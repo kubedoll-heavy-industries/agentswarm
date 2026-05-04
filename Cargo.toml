@@ -70,7 +70,7 @@ bytes = "1.11"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
 
 # LLM agent framework
-rig-core = "0.11"
+rig-core = "0.36"
 
 [profile.release]
 lto = "thin"

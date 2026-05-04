@@ -346,16 +346,15 @@ struct PendingDhtGet {
 fn is_public_addr(addr: &Multiaddr) -> bool {
     for proto in addr.iter() {
         match proto {
-            Protocol::Ip4(ip) => {
+            Protocol::Ip4(ip)
                 if ip.is_loopback()
                     || ip.is_private()
                     || ip.is_link_local()
                     || ip.is_multicast()
                     || ip.is_unspecified()
-                    || ip.is_broadcast()
-                {
-                    return false;
-                }
+                    || ip.is_broadcast() =>
+            {
+                return false;
             }
             Protocol::Ip6(ip) => {
                 if ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
@@ -709,19 +708,19 @@ async fn event_loop(
 
                     SwarmEvent::ConnectionClosed {
                         peer_id,
-                        num_established,
+                        num_established: 0,
                         ..
                     } => {
-                        if num_established == 0 {
-                            info!(%peer_id, "peer disconnected");
-                            let mut state = peers.write().await;
-                            state.connected.remove(&peer_id);
-                            state.addresses.remove(&peer_id);
-                            if let Err(e) = event_tx.try_send(NetEvent::PeerDisconnected(peer_id)) {
-                                warn!("peer disconnected event dropped, channel full: {e}");
-                            }
+                        info!(%peer_id, "peer disconnected");
+                        let mut state = peers.write().await;
+                        state.connected.remove(&peer_id);
+                        state.addresses.remove(&peer_id);
+                        if let Err(e) = event_tx.try_send(NetEvent::PeerDisconnected(peer_id)) {
+                            warn!("peer disconnected event dropped, channel full: {e}");
                         }
                     }
+
+                    SwarmEvent::ConnectionClosed { .. } => {}
 
                     SwarmEvent::NewListenAddr { address, .. } => {
                         info!(%address, "listening on");

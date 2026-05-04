@@ -5283,10 +5283,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[patch.unused]]
-name = "cudarc"
-version = "0.19.4"
-
-[[patch.unused]]
 name = "candle-core"
 version = "0.10.2"
 
@@ -5335,13 +5331,17 @@ name = "toktrie_hf_tokenizers"
 version = "1.6.1"
 
 [[patch.unused]]
+name = "cudarc"
+version = "0.19.4"
+
+[[patch.unused]]
+name = "cudarc"
+version = "0.19.4"
+
+[[patch.unused]]
 name = "openinference-instrumentation"
 version = "0.1.1"
 
 [[patch.unused]]
 name = "openinference-semantic-conventions"
 version = "0.1.1"
-
-[[patch.unused]]
-name = "cudarc"
-version = "0.19.4"

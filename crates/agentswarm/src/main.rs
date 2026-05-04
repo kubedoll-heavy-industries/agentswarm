@@ -1838,17 +1838,17 @@ impl OpenCodeStreamPrinter {
             "session.idle" => {
                 return Ok(event_session_id(&properties).is_some_and(|id| id == session_id));
             }
-            "session.status" => {
+            "session.status"
                 if event_session_id(&properties) == Some(session_id)
                     && properties
                         .get("status")
                         .and_then(|status| status.get("type").or(Some(status)))
                         .and_then(serde_json::Value::as_str)
-                        == Some("idle")
-                {
-                    return Ok(true);
-                }
+                        == Some("idle") =>
+            {
+                return Ok(true);
             }
+            "session.status" => {}
             "message.updated" => self.record_message(session_id, &properties),
             "message.part.delta" => self.print_delta(session_id, &properties, print_stream)?,
             "message.part.updated" => {

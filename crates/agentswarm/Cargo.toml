@@ -19,7 +19,7 @@ tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-toml = "0.8"
+toml = "1.1"
 libp2p = { workspace = true }
 libp2p-identity = { workspace = true }
 rig-core = { workspace = true }

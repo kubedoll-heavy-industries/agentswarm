@@ -442,9 +442,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.4"
+version = "1.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d2d5991425dfd0785aed03aedcf0b321d61975c9b5b3689c774a2610ae0b51e"
+checksum = "0aa83c34e62843d924f905e0f5c866eb1dd6545fc4d719e803d9ba6030371fce"
 dependencies = [
  "arrayref",
  "arrayvec",
@@ -5281,67 +5281,3 @@ name = "zmij"
 version = "1.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
-
-[[patch.unused]]
-name = "candle-core"
-version = "0.10.2"
-
-[[patch.unused]]
-name = "candle-flash-attn"
-version = "0.10.2"
-
-[[patch.unused]]
-name = "candle-flash-attn-v3"
-version = "0.10.2"
-
-[[patch.unused]]
-name = "candle-flashinfer"
-version = "0.10.2"
-
-[[patch.unused]]
-name = "candle-metal-kernels"
-version = "0.10.2"
-
-[[patch.unused]]
-name = "candle-nn"
-version = "0.10.2"
-
-[[patch.unused]]
-name = "candle-transformers"
-version = "0.10.2"
-
-[[patch.unused]]
-name = "mistralrs"
-version = "0.7.0"
-
-[[patch.unused]]
-name = "mistralrs-core"
-version = "0.7.0"
-
-[[patch.unused]]
-name = "mistralrs-server-core"
-version = "0.7.0"
-
-[[patch.unused]]
-name = "llguidance"
-version = "1.6.1"
-
-[[patch.unused]]
-name = "toktrie_hf_tokenizers"
-version = "1.6.1"
-
-[[patch.unused]]
-name = "cudarc"
-version = "0.19.4"
-
-[[patch.unused]]
-name = "cudarc"
-version = "0.19.4"
-
-[[patch.unused]]
-name = "openinference-instrumentation"
-version = "0.1.1"
-
-[[patch.unused]]
-name = "openinference-semantic-conventions"
-version = "0.1.1"

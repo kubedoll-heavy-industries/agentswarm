@@ -1,0 +1,32 @@
+[package]
+name = "agentswarm"
+description = "Decentralized A2A protocol over libp2p with W3C DID identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+agentswarm-did = { workspace = true }
+agentswarm-net = { workspace = true }
+agentswarm-proto = { workspace = true }
+agentswarm-runtime = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = "0.8"
+libp2p = { workspace = true }
+libp2p-identity = { workspace = true }
+rig-core = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "agentswarm"
+path = "src/main.rs"

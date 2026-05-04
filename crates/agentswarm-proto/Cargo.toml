@@ -1,0 +1,22 @@
+[package]
+name = "agentswarm-proto"
+description = "A2A protocol types and state machine for agentswarm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+url = { workspace = true }
+blake3 = { workspace = true }
+cid = { workspace = true }
+multihash = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

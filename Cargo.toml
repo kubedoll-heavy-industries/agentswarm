@@ -1,0 +1,98 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/agentswarm",
+    "crates/agentswarm-did",
+    "crates/agentswarm-net",
+    "crates/agentswarm-proto",
+    "crates/agentswarm-runtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+repository = "https://github.com/Kubedoll-Heavy-Industries/agentswarm"
+
+[workspace.dependencies]
+# Internal crates
+agentswarm-did = { path = "crates/agentswarm-did" }
+agentswarm-net = { path = "crates/agentswarm-net" }
+agentswarm-proto = { path = "crates/agentswarm-proto" }
+agentswarm-runtime = { path = "crates/agentswarm-runtime" }
+
+# Async runtime
+tokio = { version = "1.49", features = ["full"] }
+futures = "0.3"
+tokio-stream = "0.1"
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"] }
+
+# libp2p
+libp2p = { version = "0.56", features = [
+    "tcp", "noise", "yamux", "kad", "gossipsub",
+    "mdns", "request-response", "quic", "dns",
+    "identify", "macros", "tokio",
+] }
+libp2p-identity = { version = "0.2", features = ["serde", "ed25519", "rand"] }
+
+# DID / Identity
+ed25519-dalek = "2.2"
+bs58 = "0.5"
+multibase = "0.9"
+multihash = "0.19"
+sha2 = "0.10"
+blake3 = "1.8"
+cid = { version = "0.11", features = ["serde"] }
+
+# Error handling
+thiserror = "2.0"
+anyhow = "1.0"
+
+# Observability
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# Utilities
+uuid = { version = "1.21", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+url = "2.5"
+rand = "0.10"
+bytes = "1.11"
+
+# Database
+sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
+
+# LLM agent framework
+rig-core = "0.11"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1
+debug = true
+incremental = true
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile."dev-fast"]
+inherits = "dev"
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+[profile."dev-fast".package."*"]
+opt-level = 1
+debug = false

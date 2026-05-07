@@ -2121,8 +2121,8 @@ struct CodexMcpWaitArgs {
     target: Option<String>,
     #[serde(default)]
     turn_id: Option<String>,
-    #[serde(default = "default_codex_wait_timeout_ms")]
-    timeout_ms: u64,
+    #[serde(default = "default_mcp_wait_timeout_seconds")]
+    timeout_seconds: u64,
     #[serde(default = "default_true")]
     update_cursor: bool,
     #[serde(default)]
@@ -2193,8 +2193,8 @@ struct OpenCodeMcpListArgs {
 #[serde(rename_all = "camelCase")]
 struct OpenCodeMcpTargetArgs {
     target: String,
-    #[serde(default = "default_codex_wait_timeout_ms")]
-    timeout_ms: u64,
+    #[serde(default = "default_mcp_wait_timeout_seconds")]
+    timeout_seconds: u64,
     #[serde(default)]
     include_transcript: bool,
     #[serde(default)]
@@ -2228,9 +2228,19 @@ fn default_true() -> bool {
     true
 }
 
-fn default_codex_wait_timeout_ms() -> u64 {
-    300_000
+/// Default wait timeout for MCP wait calls, in seconds.
+///
+/// Aligns with Claude Code's MCP client default of 30s. Orchestrators that
+/// need to block longer should poll wait repeatedly rather than passing a
+/// huge timeout — see `MAX_MCP_WAIT_TIMEOUT_SECONDS`.
+fn default_mcp_wait_timeout_seconds() -> u64 {
+    30
 }
+
+/// Hard cap on MCP wait timeouts. Callers can request up to this much, but
+/// not more — anything larger is silently clamped. Five minutes matches the
+/// typical upper bound for "I'll wait inline" semantics in MCP clients.
+const MAX_MCP_WAIT_TIMEOUT_SECONDS: u64 = 300;
 
 async fn run_codex_app_server_mcp(args: McpCodexAppServerArgs) -> anyhow::Result<()> {
     let stdin = tokio::io::stdin();
@@ -2594,13 +2604,13 @@ fn codex_mcp_tool_descriptors() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "agents.wait",
-            "description": "Wait for a Codex turn handle and return the catchup delta since the saved cursor.",
+            "description": "Wait for a Codex turn handle and return the catchup delta since the saved cursor. timeoutSeconds defaults to 30s and is capped at 300s — poll repeatedly for longer waits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {"type": "string"},
                     "turnId": {"type": "string"},
-                    "timeoutMs": {"type": "integer", "minimum": 0},
+                    "timeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 30},
                     "updateCursor": {"type": "boolean"},
                     "includeRaw": {"type": "boolean"}
                 },
@@ -2678,13 +2688,13 @@ fn codex_mcp_tool_descriptors() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "opencode.wait",
-            "description": "Wait for a persisted OpenCode worker or raw session ID and optionally include the latest transcript.",
+            "description": "Wait for a persisted OpenCode worker or raw session ID and optionally include the latest transcript. timeoutSeconds defaults to 30s and is capped at 300s — poll repeatedly for longer waits.",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
                 "properties": {
                     "target": {"type": "string"},
-                    "timeoutMs": {"type": "integer", "minimum": 0},
+                    "timeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 30},
                     "includeTranscript": {"type": "boolean"},
                     "includeRaw": {"type": "boolean"},
                     "limit": {"type": "integer", "minimum": 1}
@@ -3781,7 +3791,7 @@ async fn codex_wait_value(
         &client,
         &thread_id,
         &turn_id,
-        Duration::from_millis(args.timeout_ms),
+        Duration::from_secs(args.timeout_seconds.min(MAX_MCP_WAIT_TIMEOUT_SECONDS)),
     )
     .await?;
     let thread = client.thread_read(&thread_id, true).await?;
@@ -4044,9 +4054,12 @@ async fn opencode_mcp_wait_value(
     let client = OpenCodeClient::new(&config.base_url)?;
     let session = load_opencode_session_opt(&config.state_path)?;
     let (target, session_id) = opencode_resolve_mcp_target(session.as_ref(), Some(&args.target))?;
-    let wait =
-        wait_for_opencode_session(&client, &session_id, Duration::from_millis(args.timeout_ms))
-            .await?;
+    let wait = wait_for_opencode_session(
+        &client,
+        &session_id,
+        Duration::from_secs(args.timeout_seconds.min(MAX_MCP_WAIT_TIMEOUT_SECONDS)),
+    )
+    .await?;
     let transcript = if args.include_transcript {
         let directory = opencode_stream_directory(None, session.as_ref())?;
         let messages = client

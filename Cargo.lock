@@ -44,8 +44,10 @@ dependencies = [
  "agentswarm-did",
  "agentswarm-net",
  "agentswarm-proto",
+ "agentswarm-registry",
  "agentswarm-runtime",
  "anyhow",
+ "chrono",
  "clap",
  "libp2p",
  "libp2p-identity",
@@ -57,6 +59,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

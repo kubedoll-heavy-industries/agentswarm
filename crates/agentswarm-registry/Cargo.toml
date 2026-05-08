@@ -1,0 +1,31 @@
+[package]
+name = "agentswarm-registry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Persistent agent record + runtime binding registry, backed by lattica."
+
+[dependencies]
+agentswarm-runtime = { workspace = true }
+
+# Persistence substrate. Sled is the same on-disk store lattica uses
+# internally; we use it directly for v1 because lattica's transitive deps are
+# currently unbuildable (beetswap 0.5.0 → multihash-codetable 0.1.x →
+# core2 ^0.4.0, all of which are yanked from crates.io). When lattica's deps
+# are unstuck we can swap this for a `Backend` trait + `LatticaBackend` impl
+# without changing the registry's public API or persisted layout.
+sled = "0.34"
+
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tempfile = "3.13"
+serde_json = { workspace = true }

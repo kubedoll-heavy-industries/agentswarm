@@ -5,6 +5,7 @@ members = [
     "crates/agentswarm-did",
     "crates/agentswarm-net",
     "crates/agentswarm-proto",
+    "crates/agentswarm-registry",
     "crates/agentswarm-runtime",
 ]
 
@@ -20,6 +21,7 @@ repository = "https://github.com/Kubedoll-Heavy-Industries/agentswarm"
 agentswarm-did = { path = "crates/agentswarm-did" }
 agentswarm-net = { path = "crates/agentswarm-net" }
 agentswarm-proto = { path = "crates/agentswarm-proto" }
+agentswarm-registry = { path = "crates/agentswarm-registry" }
 agentswarm-runtime = { path = "crates/agentswarm-runtime" }
 
 # Async runtime

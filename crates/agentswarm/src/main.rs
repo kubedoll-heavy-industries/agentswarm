@@ -19,6 +19,7 @@ use agentswarm_runtime::opencode::{
     OpenCodeClient, OpenCodeCreateSession, OpenCodeEventStream, OpenCodeModelRef, OpenCodePrompt,
 };
 use agentswarm_runtime::pi::{PiAdapter, PiConfig};
+use anyhow::Context;
 use clap::{Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -97,6 +98,166 @@ enum Command {
         #[command(subcommand)]
         command: ClaudeSdkCommand,
     },
+    /// Manage the persisted agent registry (alias → identity + runtime bindings).
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCommand {
+    /// Register a new agent with its first runtime binding.
+    Register(AgentRegisterArgs),
+    /// List all registered agents.
+    List(AgentListArgs),
+    /// Show one agent's identity, policy, and bindings.
+    Show(AgentShowArgs),
+    /// Remove an agent and all its bindings.
+    Unregister(AgentUnregisterArgs),
+    /// Add a new runtime binding to an existing agent.
+    Bind(AgentBindArgs),
+    /// Remove a runtime binding by ID.
+    Unbind(AgentUnbindArgs),
+    /// Replace the binding for a given harness (remove + add).
+    Rebind(AgentBindArgs),
+    /// Set a single key in a harness's options blob.
+    SetOption(AgentSetOptionArgs),
+    /// Replace an agent's policy (loaded from a JSON file or built from flags).
+    SetPolicy(AgentSetPolicyArgs),
+    /// Migrate legacy `.agentswarm/opencode.json` and `.agentswarm/codex-app-server.json`
+    /// state into the agent registry. Idempotent on re-run.
+    Migrate(AgentMigrateArgs),
+}
+
+#[derive(Args, Clone)]
+struct AgentRegistryArgs {
+    /// State directory holding the registry sled store. Default `.agentswarm/`.
+    #[arg(long = "state-dir", default_value = ".agentswarm")]
+    state_dir: PathBuf,
+}
+
+#[derive(Args)]
+struct AgentRegisterArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    /// Stable alias used as the registry key.
+    #[arg(long)]
+    alias: String,
+    /// `did:p2p:...` for the agent. Required — auto-generation lands later.
+    #[arg(long)]
+    did: String,
+    /// Optional human-readable display name.
+    #[arg(long = "display-name")]
+    display_name: Option<String>,
+    /// Harness identifier for the first binding (e.g. `opencode`, `codex_app_server`).
+    #[arg(long)]
+    harness: String,
+    /// Provider/model pair, formatted as `provider/model`.
+    #[arg(long)]
+    model: Option<String>,
+    /// Working directory for this binding.
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    /// Harness-specific session/thread ID. Random UUID if omitted.
+    #[arg(long = "external-id")]
+    external_id: Option<String>,
+    /// Repeatable `key=value` flags merged into the binding's options blob.
+    #[arg(long = "option", value_name = "KEY=VALUE")]
+    options: Vec<String>,
+    /// Optional path to a JSON `AgentPolicy` document.
+    #[arg(long = "policy-file")]
+    policy_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct AgentListArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    /// Filter to agents with at least one binding of the given harness.
+    #[arg(long)]
+    harness: Option<String>,
+    /// Print full JSON instead of an alias summary.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct AgentShowArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    alias: String,
+}
+
+#[derive(Args)]
+struct AgentUnregisterArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    alias: String,
+}
+
+#[derive(Args)]
+struct AgentBindArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    alias: String,
+    #[arg(long)]
+    harness: String,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    cwd: Option<PathBuf>,
+    #[arg(long = "external-id")]
+    external_id: Option<String>,
+    #[arg(long = "option", value_name = "KEY=VALUE")]
+    options: Vec<String>,
+}
+
+#[derive(Args)]
+struct AgentUnbindArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    alias: String,
+    /// Specific binding ID to remove.
+    #[arg(long = "binding-id")]
+    binding_id: String,
+}
+
+#[derive(Args)]
+struct AgentSetOptionArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    alias: String,
+    #[arg(long)]
+    harness: String,
+    #[arg(long)]
+    key: String,
+    /// JSON value (e.g. `"high"`, `42`, `{"nested": true}`).
+    #[arg(long)]
+    value: String,
+}
+
+#[derive(Args)]
+struct AgentSetPolicyArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    alias: String,
+    /// Path to a JSON document encoding `AgentPolicy`. If absent, an empty
+    /// policy is written (clearing any existing policy fields).
+    #[arg(long = "policy-file")]
+    policy_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct AgentMigrateArgs {
+    #[command(flatten)]
+    registry: AgentRegistryArgs,
+    /// Path to legacy `.agentswarm/opencode.json`. Defaults under `--state-dir`.
+    #[arg(long = "opencode-state")]
+    opencode_state: Option<PathBuf>,
+    /// Path to legacy `.agentswarm/codex-app-server.json`. Defaults under `--state-dir`.
+    #[arg(long = "codex-state")]
+    codex_state: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -889,6 +1050,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Pi { command } => {
             run_pi(command).await?;
+        }
+        Command::Agent { command } => {
+            run_agent_cli(command).await?;
         }
         Command::ClaudeSdk { command } => {
             run_claude_sdk(command).await?;
@@ -2055,6 +2219,472 @@ async fn run_mcp(command: McpCommand) -> anyhow::Result<()> {
     }
 }
 
+// ===== `agentswarm agent` subcommand =====
+//
+// Thin wrappers around `agentswarm_registry::AgentRegistry`. Each handler:
+//   1. opens the registry under `--state-dir`
+//   2. parses CLI args into registry types
+//   3. calls one or two registry methods
+//   4. prints a JSON result on stdout
+//
+// Migration is the only handler with non-trivial logic — it reads the legacy
+// `OpenCodeSessionState` and `CodexAppServerSession` files and rebuilds
+// `AgentRecord` + `RuntimeBindingV1` for each stored agent.
+
+async fn run_agent_cli(command: AgentCommand) -> anyhow::Result<()> {
+    match command {
+        AgentCommand::Register(args) => agent_register(args).await,
+        AgentCommand::List(args) => agent_list(args).await,
+        AgentCommand::Show(args) => agent_show(args).await,
+        AgentCommand::Unregister(args) => agent_unregister(args).await,
+        AgentCommand::Bind(args) => agent_bind(args, false).await,
+        AgentCommand::Rebind(args) => agent_bind(args, true).await,
+        AgentCommand::Unbind(args) => agent_unbind(args).await,
+        AgentCommand::SetOption(args) => agent_set_option(args).await,
+        AgentCommand::SetPolicy(args) => agent_set_policy(args).await,
+        AgentCommand::Migrate(args) => agent_migrate(args).await,
+    }
+}
+
+fn parse_kv_options(items: &[String]) -> anyhow::Result<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for item in items {
+        let (key, value) = item
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("--option must be KEY=VALUE, got `{item}`"))?;
+        // Try to parse the value as JSON; fall back to string.
+        let parsed = serde_json::from_str(value)
+            .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+        map.insert(key.to_string(), parsed);
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+fn parse_model_ref(s: Option<&str>) -> Option<agentswarm_registry::ModelRef> {
+    let s = s?;
+    let (provider, model) = s.split_once('/')?;
+    Some(agentswarm_registry::ModelRef {
+        provider_id: provider.to_string(),
+        model_id: model.to_string(),
+    })
+}
+
+fn read_policy_file(path: &Path) -> anyhow::Result<agentswarm_registry::AgentPolicy> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading policy file {}", path.display()))?;
+    let policy: agentswarm_registry::AgentPolicy = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing policy file {}", path.display()))?;
+    Ok(policy)
+}
+
+fn build_binding(
+    identity: &AgentIdentity,
+    harness: &str,
+    external_id: Option<String>,
+    model: Option<&str>,
+    cwd: Option<&Path>,
+    options: &[String],
+) -> anyhow::Result<agentswarm_registry::RuntimeBindingV1> {
+    Ok(agentswarm_registry::RuntimeBindingV1 {
+        id: format!("binding_{}", uuid::Uuid::now_v7()),
+        agent_id: identity.id.clone(),
+        agent_did: identity.did.clone(),
+        harness: harness.to_string(),
+        external_id: external_id.unwrap_or_else(|| format!("session_{}", uuid::Uuid::now_v7())),
+        model: parse_model_ref(model),
+        workspace: cwd.map(|p| p.display().to_string()),
+        options: parse_kv_options(options)?,
+        last_active: Some(chrono::Utc::now().to_rfc3339()),
+        workload: None,
+        delegation: None,
+        metadata: serde_json::Value::Null,
+    })
+}
+
+async fn open_registry(
+    args: &AgentRegistryArgs,
+) -> anyhow::Result<agentswarm_registry::AgentRegistry> {
+    agentswarm_registry::AgentRegistry::open(&args.state_dir)
+        .await
+        .map_err(|e| anyhow::anyhow!("opening registry: {e}"))
+}
+
+async fn agent_register(args: AgentRegisterArgs) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let identity = AgentIdentity::from_did_p2p(&args.alias, &args.did)
+        .map_err(|e| anyhow::anyhow!("invalid DID: {e}"))?;
+    let policy = match args.policy_file.as_deref() {
+        Some(path) => read_policy_file(path)?,
+        None => agentswarm_registry::AgentPolicy::default(),
+    };
+    let binding = build_binding(
+        &identity,
+        &args.harness,
+        args.external_id,
+        args.model.as_deref(),
+        args.cwd.as_deref(),
+        &args.options,
+    )?;
+
+    registry
+        .register_agent(&args.alias, identity.clone(), policy, binding.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("register: {e}"))?;
+
+    print_json(&serde_json::json!({
+        "alias": args.alias,
+        "did": identity.did,
+        "binding": binding,
+    }))?;
+    Ok(())
+}
+
+async fn agent_list(args: AgentListArgs) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let mut records = registry
+        .list_agents()
+        .await
+        .map_err(|e| anyhow::anyhow!("list: {e}"))?;
+    if let Some(harness) = args.harness.as_deref() {
+        records.retain(|r| r.bindings.iter().any(|b| b.harness == harness));
+    }
+
+    if args.json {
+        print_json(&serde_json::json!({ "agents": records }))?;
+    } else {
+        for record in &records {
+            let harnesses: Vec<&str> = record.bindings.iter().map(|b| b.harness.as_str()).collect();
+            println!(
+                "{:<24} {} ({} binding(s): {})",
+                record.identity.name,
+                record.identity.did,
+                record.bindings.len(),
+                if harnesses.is_empty() {
+                    "-".to_string()
+                } else {
+                    harnesses.join(", ")
+                }
+            );
+        }
+        if records.is_empty() {
+            println!("(no agents registered)");
+        }
+    }
+    Ok(())
+}
+
+async fn agent_show(args: AgentShowArgs) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let record = registry
+        .get_agent(&args.alias)
+        .await
+        .map_err(|e| anyhow::anyhow!("show: {e}"))?
+        .ok_or_else(|| anyhow::anyhow!("agent `{}` not found", args.alias))?;
+    print_json(&record)?;
+    Ok(())
+}
+
+async fn agent_unregister(args: AgentUnregisterArgs) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let removed = registry
+        .unregister_agent(&args.alias)
+        .await
+        .map_err(|e| anyhow::anyhow!("unregister: {e}"))?;
+    print_json(&serde_json::json!({
+        "alias": args.alias,
+        "removed": removed,
+    }))?;
+    Ok(())
+}
+
+async fn agent_bind(args: AgentBindArgs, replace_existing: bool) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let record = registry
+        .get_agent(&args.alias)
+        .await
+        .map_err(|e| anyhow::anyhow!("get_agent: {e}"))?
+        .ok_or_else(|| anyhow::anyhow!("agent `{}` not found", args.alias))?;
+
+    if replace_existing {
+        // `rebind` semantics: remove existing bindings for this harness, then add the new one.
+        for binding in &record.bindings {
+            if binding.harness == args.harness {
+                registry
+                    .remove_binding(&args.alias, &binding.id)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("remove_binding: {e}"))?;
+            }
+        }
+    }
+
+    let binding = build_binding(
+        &record.identity,
+        &args.harness,
+        args.external_id,
+        args.model.as_deref(),
+        args.cwd.as_deref(),
+        &args.options,
+    )?;
+    registry
+        .add_binding(&args.alias, binding.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("add_binding: {e}"))?;
+
+    print_json(&serde_json::json!({
+        "alias": args.alias,
+        "binding": binding,
+    }))?;
+    Ok(())
+}
+
+async fn agent_unbind(args: AgentUnbindArgs) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let removed = registry
+        .remove_binding(&args.alias, &args.binding_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("unbind: {e}"))?;
+    print_json(&serde_json::json!({
+        "alias": args.alias,
+        "bindingId": args.binding_id,
+        "removed": removed,
+    }))?;
+    Ok(())
+}
+
+async fn agent_set_option(args: AgentSetOptionArgs) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let value: serde_json::Value = serde_json::from_str(&args.value)
+        .unwrap_or_else(|_| serde_json::Value::String(args.value.clone()));
+    registry
+        .set_option(&args.alias, &args.harness, &args.key, value.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("set_option: {e}"))?;
+    print_json(&serde_json::json!({
+        "alias": args.alias,
+        "harness": args.harness,
+        "key": args.key,
+        "value": value,
+    }))?;
+    Ok(())
+}
+
+async fn agent_set_policy(args: AgentSetPolicyArgs) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let policy = match args.policy_file.as_deref() {
+        Some(path) => read_policy_file(path)?,
+        None => agentswarm_registry::AgentPolicy::default(),
+    };
+    registry
+        .set_policy(&args.alias, policy.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("set_policy: {e}"))?;
+    print_json(&serde_json::json!({
+        "alias": args.alias,
+        "policy": policy,
+    }))?;
+    Ok(())
+}
+
+async fn agent_migrate(args: AgentMigrateArgs) -> anyhow::Result<()> {
+    let registry = open_registry(&args.registry).await?;
+    let opencode_path = args
+        .opencode_state
+        .clone()
+        .unwrap_or_else(|| args.registry.state_dir.join("opencode.json"));
+    let codex_path = args
+        .codex_state
+        .clone()
+        .unwrap_or_else(|| args.registry.state_dir.join("codex-app-server.json"));
+
+    let mut report = MigrationReport::default();
+    migrate_opencode_state(&registry, &opencode_path, &mut report).await?;
+    migrate_codex_state(&registry, &codex_path, &mut report).await?;
+
+    print_json(&report)?;
+    Ok(())
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MigrationReport {
+    agents_migrated: u32,
+    bindings_migrated: u32,
+    bindings_skipped_existing_alias: u32,
+    files_not_found: Vec<String>,
+}
+
+async fn migrate_opencode_state(
+    registry: &agentswarm_registry::AgentRegistry,
+    path: &Path,
+    report: &mut MigrationReport,
+) -> anyhow::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            report.files_not_found.push(path.display().to_string());
+            return Ok(());
+        }
+        Err(e) => return Err(anyhow::anyhow!("read {}: {e}", path.display())),
+    };
+    let state: OpenCodeSessionState = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing OpenCode state at {}", path.display()))?;
+    let workspace = state.workspace.display().to_string();
+    // Migrate the team root agent (state.team) under the team's session name,
+    // alongside individual workers. Edge case: a worker named the same as the
+    // team will be merged via register_or_attach; that's a pre-existing
+    // ambiguity in the legacy state files, not introduced here.
+    let team_binding = legacy_binding_from_opencode(&state.team, &workspace);
+    register_or_attach(
+        registry,
+        &state.name,
+        &state.team.identity,
+        team_binding,
+        report,
+    )
+    .await?;
+    for (alias, stored) in &state.agents {
+        let binding = legacy_binding_from_opencode(stored, &workspace);
+        register_or_attach(registry, alias, &stored.identity, binding, report).await?;
+    }
+    Ok(())
+}
+
+async fn migrate_codex_state(
+    registry: &agentswarm_registry::AgentRegistry,
+    path: &Path,
+    report: &mut MigrationReport,
+) -> anyhow::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            report.files_not_found.push(path.display().to_string());
+            return Ok(());
+        }
+        Err(e) => return Err(anyhow::anyhow!("read {}: {e}", path.display())),
+    };
+    let state: CodexAppServerSession = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing Codex state at {}", path.display()))?;
+    let workspace = state.workspace.display().to_string();
+    // Migrate the team root agent (state.team) under the team's session name,
+    // alongside individual workers. Edge case: a worker named the same as the
+    // team will be merged via register_or_attach; that's a pre-existing
+    // ambiguity in the legacy state files, not introduced here.
+    let team_binding = legacy_binding_from_codex(&state.team, &workspace);
+    register_or_attach(
+        registry,
+        &state.name,
+        &state.team.identity,
+        team_binding,
+        report,
+    )
+    .await?;
+    for (alias, stored) in &state.agents {
+        let binding = legacy_binding_from_codex(stored, &workspace);
+        register_or_attach(registry, alias, &stored.identity, binding, report).await?;
+    }
+    Ok(())
+}
+
+fn legacy_binding_from_opencode(
+    stored: &StoredOpenCodeAgent,
+    workspace: &str,
+) -> agentswarm_registry::RuntimeBindingV1 {
+    let model = stored
+        .model
+        .as_ref()
+        .map(|m| agentswarm_registry::ModelRef {
+            provider_id: m.provider_id.clone(),
+            model_id: m.model_id.clone(),
+        });
+    agentswarm_registry::RuntimeBindingV1 {
+        id: stored.runtime.id.clone(),
+        agent_id: stored.runtime.agent_id.clone(),
+        agent_did: stored.runtime.agent_did.clone(),
+        harness: "opencode".to_string(),
+        external_id: stored.runtime.external_id().to_string(),
+        model,
+        workspace: Some(workspace.to_string()),
+        options: serde_json::json!({
+            "agent": stored.agent,
+            "title": stored.title,
+            "lastUserMessageId": stored.last_user_message_id,
+            "lastAssistantMessageId": stored.last_assistant_message_id,
+        }),
+        last_active: Some(chrono::Utc::now().to_rfc3339()),
+        workload: stored.runtime.workload.clone(),
+        delegation: stored.runtime.delegation.clone(),
+        metadata: stored.metadata.clone(),
+    }
+}
+
+fn legacy_binding_from_codex(
+    stored: &StoredCodexThread,
+    workspace: &str,
+) -> agentswarm_registry::RuntimeBindingV1 {
+    agentswarm_registry::RuntimeBindingV1 {
+        id: stored.runtime.id.clone(),
+        agent_id: stored.runtime.agent_id.clone(),
+        agent_did: stored.runtime.agent_did.clone(),
+        harness: "codex_app_server".to_string(),
+        external_id: stored.runtime.external_id().to_string(),
+        model: None,
+        workspace: Some(workspace.to_string()),
+        options: serde_json::json!({
+            "title": stored.title,
+            "lastTurnId": stored.last_turn_id,
+        }),
+        last_active: Some(chrono::Utc::now().to_rfc3339()),
+        workload: stored.runtime.workload.clone(),
+        delegation: stored.runtime.delegation.clone(),
+        metadata: stored.metadata.clone(),
+    }
+}
+
+async fn register_or_attach(
+    registry: &agentswarm_registry::AgentRegistry,
+    alias: &str,
+    identity: &AgentIdentity,
+    binding: agentswarm_registry::RuntimeBindingV1,
+    report: &mut MigrationReport,
+) -> anyhow::Result<()> {
+    match registry.get_agent(alias).await {
+        Ok(Some(existing)) => {
+            // Already migrated. Skip if a binding with this id (or matching
+            // harness+external_id) is already there — keeps the migration
+            // idempotent on re-run.
+            let already = existing.bindings.iter().any(|b| {
+                b.id == binding.id
+                    || (b.harness == binding.harness && b.external_id == binding.external_id)
+            });
+            if already {
+                report.bindings_skipped_existing_alias += 1;
+                return Ok(());
+            }
+            registry
+                .add_binding(alias, binding)
+                .await
+                .map_err(|e| anyhow::anyhow!("add_binding: {e}"))?;
+            report.bindings_migrated += 1;
+            Ok(())
+        }
+        Ok(None) => {
+            registry
+                .register_agent(
+                    alias,
+                    identity.clone(),
+                    agentswarm_registry::AgentPolicy::default(),
+                    binding,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("register_agent: {e}"))?;
+            report.agents_migrated += 1;
+            report.bindings_migrated += 1;
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!("get_agent: {e}")),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct McpJsonRpcRequest {
     #[serde(default)]
@@ -2121,8 +2751,8 @@ struct CodexMcpWaitArgs {
     target: Option<String>,
     #[serde(default)]
     turn_id: Option<String>,
-    #[serde(default = "default_codex_wait_timeout_ms")]
-    timeout_ms: u64,
+    #[serde(default = "default_mcp_wait_timeout_seconds")]
+    timeout_seconds: u64,
     #[serde(default = "default_true")]
     update_cursor: bool,
     #[serde(default)]
@@ -2193,8 +2823,8 @@ struct OpenCodeMcpListArgs {
 #[serde(rename_all = "camelCase")]
 struct OpenCodeMcpTargetArgs {
     target: String,
-    #[serde(default = "default_codex_wait_timeout_ms")]
-    timeout_ms: u64,
+    #[serde(default = "default_mcp_wait_timeout_seconds")]
+    timeout_seconds: u64,
     #[serde(default)]
     include_transcript: bool,
     #[serde(default)]
@@ -2228,9 +2858,19 @@ fn default_true() -> bool {
     true
 }
 
-fn default_codex_wait_timeout_ms() -> u64 {
-    300_000
+/// Default wait timeout for MCP wait calls, in seconds.
+///
+/// Aligns with Claude Code's MCP client default of 30s. Orchestrators that
+/// need to block longer should poll wait repeatedly rather than passing a
+/// huge timeout — see `MAX_MCP_WAIT_TIMEOUT_SECONDS`.
+fn default_mcp_wait_timeout_seconds() -> u64 {
+    30
 }
+
+/// Hard cap on MCP wait timeouts. Callers can request up to this much, but
+/// not more — anything larger is silently clamped. Five minutes matches the
+/// typical upper bound for "I'll wait inline" semantics in MCP clients.
+const MAX_MCP_WAIT_TIMEOUT_SECONDS: u64 = 300;
 
 async fn run_codex_app_server_mcp(args: McpCodexAppServerArgs) -> anyhow::Result<()> {
     let stdin = tokio::io::stdin();
@@ -2594,13 +3234,13 @@ fn codex_mcp_tool_descriptors() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "agents.wait",
-            "description": "Wait for a Codex turn handle and return the catchup delta since the saved cursor.",
+            "description": "Wait for a Codex turn handle and return the catchup delta since the saved cursor. timeoutSeconds defaults to 30s and is capped at 300s — poll repeatedly for longer waits.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target": {"type": "string"},
                     "turnId": {"type": "string"},
-                    "timeoutMs": {"type": "integer", "minimum": 0},
+                    "timeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 30},
                     "updateCursor": {"type": "boolean"},
                     "includeRaw": {"type": "boolean"}
                 },
@@ -2678,13 +3318,13 @@ fn codex_mcp_tool_descriptors() -> Vec<serde_json::Value> {
         }),
         serde_json::json!({
             "name": "opencode.wait",
-            "description": "Wait for a persisted OpenCode worker or raw session ID and optionally include the latest transcript.",
+            "description": "Wait for a persisted OpenCode worker or raw session ID and optionally include the latest transcript. timeoutSeconds defaults to 30s and is capped at 300s — poll repeatedly for longer waits.",
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
                 "properties": {
                     "target": {"type": "string"},
-                    "timeoutMs": {"type": "integer", "minimum": 0},
+                    "timeoutSeconds": {"type": "integer", "minimum": 0, "maximum": 300, "default": 30},
                     "includeTranscript": {"type": "boolean"},
                     "includeRaw": {"type": "boolean"},
                     "limit": {"type": "integer", "minimum": 1}
@@ -3781,7 +4421,7 @@ async fn codex_wait_value(
         &client,
         &thread_id,
         &turn_id,
-        Duration::from_millis(args.timeout_ms),
+        Duration::from_secs(args.timeout_seconds.min(MAX_MCP_WAIT_TIMEOUT_SECONDS)),
     )
     .await?;
     let thread = client.thread_read(&thread_id, true).await?;
@@ -4044,9 +4684,12 @@ async fn opencode_mcp_wait_value(
     let client = OpenCodeClient::new(&config.base_url)?;
     let session = load_opencode_session_opt(&config.state_path)?;
     let (target, session_id) = opencode_resolve_mcp_target(session.as_ref(), Some(&args.target))?;
-    let wait =
-        wait_for_opencode_session(&client, &session_id, Duration::from_millis(args.timeout_ms))
-            .await?;
+    let wait = wait_for_opencode_session(
+        &client,
+        &session_id,
+        Duration::from_secs(args.timeout_seconds.min(MAX_MCP_WAIT_TIMEOUT_SECONDS)),
+    )
+    .await?;
     let transcript = if args.include_transcript {
         let directory = opencode_stream_directory(None, session.as_ref())?;
         let messages = client

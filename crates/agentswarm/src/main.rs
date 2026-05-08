@@ -2529,6 +2529,19 @@ async fn migrate_opencode_state(
     let state: OpenCodeSessionState = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing OpenCode state at {}", path.display()))?;
     let workspace = state.workspace.display().to_string();
+    // Migrate the team root agent (state.team) under the team's session name,
+    // alongside individual workers. Edge case: a worker named the same as the
+    // team will be merged via register_or_attach; that's a pre-existing
+    // ambiguity in the legacy state files, not introduced here.
+    let team_binding = legacy_binding_from_opencode(&state.team, &workspace);
+    register_or_attach(
+        registry,
+        &state.name,
+        &state.team.identity,
+        team_binding,
+        report,
+    )
+    .await?;
     for (alias, stored) in &state.agents {
         let binding = legacy_binding_from_opencode(stored, &workspace);
         register_or_attach(registry, alias, &stored.identity, binding, report).await?;
@@ -2552,6 +2565,19 @@ async fn migrate_codex_state(
     let state: CodexAppServerSession = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing Codex state at {}", path.display()))?;
     let workspace = state.workspace.display().to_string();
+    // Migrate the team root agent (state.team) under the team's session name,
+    // alongside individual workers. Edge case: a worker named the same as the
+    // team will be merged via register_or_attach; that's a pre-existing
+    // ambiguity in the legacy state files, not introduced here.
+    let team_binding = legacy_binding_from_codex(&state.team, &workspace);
+    register_or_attach(
+        registry,
+        &state.name,
+        &state.team.identity,
+        team_binding,
+        report,
+    )
+    .await?;
     for (alias, stored) in &state.agents {
         let binding = legacy_binding_from_codex(stored, &workspace);
         register_or_attach(registry, alias, &stored.identity, binding, report).await?;

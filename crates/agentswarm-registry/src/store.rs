@@ -51,16 +51,16 @@ impl AgentRegistry {
         let state_dir = state_dir.as_ref();
         std::fs::create_dir_all(state_dir)?;
         let db_path = state_dir.join("registry.sled");
-        let db = sled::open(&db_path).map_err(|e| RegistryError::Lattica(e.to_string()))?;
+        let db = sled::open(&db_path).map_err(|e| RegistryError::Storage(e.to_string()))?;
         let agents = db
             .open_tree(AGENTS_TREE)
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         let did_index = db
             .open_tree(DID_INDEX_TREE)
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         let aliases = db
             .open_tree(ALIASES_TREE)
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -181,7 +181,7 @@ impl AgentRegistry {
             .inner
             .agents
             .remove(key.as_bytes())
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?
+            .map_err(|e| RegistryError::Storage(e.to_string()))?
             .is_some();
 
         if existed {
@@ -289,7 +289,7 @@ impl AgentRegistry {
             .inner
             .agents
             .get(key.as_bytes())
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         match bytes {
             Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             None => Ok(None),
@@ -306,7 +306,7 @@ impl AgentRegistry {
         self.inner
             .agents
             .insert(key.as_bytes(), bytes)
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -315,7 +315,7 @@ impl AgentRegistry {
         self.inner
             .agents
             .remove(key.as_bytes())
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -323,7 +323,7 @@ impl AgentRegistry {
         let prefix = binding_prefix(alias);
         let mut out = Vec::new();
         for kv in self.inner.agents.scan_prefix(prefix.as_bytes()) {
-            let (_key, value) = kv.map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            let (_key, value) = kv.map_err(|e| RegistryError::Storage(e.to_string()))?;
             let binding: RuntimeBindingV1 = serde_json::from_slice(&value)?;
             out.push(binding);
         }
@@ -336,7 +336,7 @@ impl AgentRegistry {
         self.inner
             .agents
             .insert(key.as_bytes(), bytes)
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -345,7 +345,7 @@ impl AgentRegistry {
         self.inner
             .agents
             .remove(key.as_bytes())
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -354,7 +354,7 @@ impl AgentRegistry {
             .inner
             .did_index
             .get(did.as_bytes())
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         match bytes {
             Some(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
             None => Ok(None),
@@ -365,7 +365,7 @@ impl AgentRegistry {
         self.inner
             .did_index
             .insert(did.as_bytes(), alias.as_bytes())
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -373,14 +373,14 @@ impl AgentRegistry {
         self.inner
             .did_index
             .remove(did.as_bytes())
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 
     fn list_aliases(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         for kv in self.inner.aliases.iter() {
-            let (key, _) = kv.map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            let (key, _) = kv.map_err(|e| RegistryError::Storage(e.to_string()))?;
             out.push(String::from_utf8_lossy(&key).into_owned());
         }
         out.sort();
@@ -391,7 +391,7 @@ impl AgentRegistry {
         self.inner
             .aliases
             .insert(alias.as_bytes(), &[])
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -399,7 +399,7 @@ impl AgentRegistry {
         self.inner
             .aliases
             .remove(alias.as_bytes())
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 
@@ -407,7 +407,7 @@ impl AgentRegistry {
         self.inner
             .db
             .flush()
-            .map_err(|e| RegistryError::Lattica(e.to_string()))?;
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
         Ok(())
     }
 }

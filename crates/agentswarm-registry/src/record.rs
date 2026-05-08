@@ -12,10 +12,11 @@ pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
 /// Top-level persisted record per agent alias.
 ///
 /// **Encoding:** record bodies are persisted as `serde_json` byte vectors
-/// inside lattica's value slots. We chose JSON over `bincode` for two reasons:
-/// (1) lattica's value type is already `Vec<u8>` so the encoding is our
-/// choice, and (2) JSON survives schema evolution gracefully (unknown fields
-/// are ignored on read; new optional fields don't break old records).
+/// inside the backing key-value store. JSON over `bincode` for two reasons:
+/// (1) the backend (sled today, lattica when its deps are unstuck) takes
+/// `Vec<u8>` for values so encoding choice is ours, and (2) JSON survives
+/// schema evolution gracefully — unknown fields are ignored on read and new
+/// optional fields don't break existing records.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRecord {

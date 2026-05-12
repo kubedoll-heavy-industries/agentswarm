@@ -73,6 +73,7 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "migrate"] }
 
 # LLM agent framework
 rig-core = "0.11"
+keyring = "2.3"
 
 [profile.release]
 lto = "thin"

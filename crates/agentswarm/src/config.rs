@@ -121,6 +121,26 @@ pub struct StorageConfig {
     /// Defaults to `keys/did.pem` relative to the config file.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_path: Option<PathBuf>,
+    /// Key storage backend for DID material.
+    #[serde(default)]
+    pub key_backend: KeyBackend,
+    /// Keychain service name when using `key_backend = "keychain"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keychain_service: Option<String>,
+    /// Keychain account name when using `key_backend = "keychain"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keychain_account: Option<String>,
+}
+
+/// DID key material storage backend.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyBackend {
+    /// Persist keys as protobuf bytes in a local file.
+    #[default]
+    File,
+    /// Persist keys in the OS keychain/keyring.
+    Keychain,
 }
 
 /// Tracing configuration.

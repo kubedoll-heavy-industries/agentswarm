@@ -1,18 +1,10 @@
 {
   "mcpServers": {
     "agentswarm": {
-      "command": "cargo",
+      "command": "agentswarm",
       "args": [
-        "run",
-        "--quiet",
-        "--release",
-        "--package",
-        "agentswarm",
-        "--bin",
-        "agentswarm",
-        "--",
         "mcp",
-        "codex-app-server"
+        "serve"
       ]
     }
   }

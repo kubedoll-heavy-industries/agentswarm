@@ -5,6 +5,10 @@
 use agentswarm_runtime::identity::{AgentIdentity, DelegationRef, WorkloadIdentity};
 use serde::{Deserialize, Serialize};
 
+// Re-export so that `crate::record::AgentPolicy` continues to resolve for
+// sibling modules and the public API.
+pub use agentswarm_runtime::identity::AgentPolicy;
+
 /// Schema version for the persisted registry. Bump when `AgentRecord` shape
 /// changes in a backward-incompatible way.
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
@@ -84,42 +88,6 @@ pub struct RuntimeBindingV1 {
 pub struct ModelRef {
     pub provider_id: String,
     pub model_id: String,
-}
-
-/// Declarative policy slot. Mirrors agentcontainers' `OrgPolicy` shape.
-/// Schema-only in v0.2 — no enforcement code reads these fields yet.
-/// The forward-compat layer is intentional: adding real enforcement later
-/// must not require a schema migration.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPolicy {
-    #[serde(default)]
-    pub version: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_filesystem_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_network_hosts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_mcp_images: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed_capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub denied_capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_tool_calls_per_session: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub require_approval_for: Vec<String>,
-    /// Default true preserves existing behavior (worker output applied directly
-    /// to the working tree). When `agentswarm.review` ships, setting this to
-    /// false routes completed work to a staging area instead.
-    #[serde(default = "default_auto_merge")]
-    pub auto_merge: bool,
-    #[serde(default)]
-    pub custom: serde_json::Value,
-}
-
-fn default_auto_merge() -> bool {
-    true
 }
 
 /// What [`AgentRegistry::resolve_target`] returns: the stable identity plus

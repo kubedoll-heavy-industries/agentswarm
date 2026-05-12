@@ -229,6 +229,43 @@ pub struct AgentRegistry {
     pub bindings: BTreeMap<String, Vec<RuntimeBinding>>,
 }
 
+/// Declarative policy slot for an agent.
+///
+/// Lives in `agentswarm-runtime` so that adapter code can validate spawn
+/// requests without introducing a circular dependency on `agentswarm-registry`.
+/// The registry re-exports this type (or imports it) for persistence.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPolicy {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_filesystem_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_network_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_mcp_images: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls_per_session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_approval_for: Vec<String>,
+    /// Default true preserves existing behavior (worker output applied directly
+    /// to the working tree). When review/staging ships, setting this to false
+    /// routes completed work to a staging area instead.
+    #[serde(default = "default_auto_merge")]
+    pub auto_merge: bool,
+    #[serde(default)]
+    pub custom: serde_json::Value,
+}
+
+fn default_auto_merge() -> bool {
+    true
+}
+
 impl AgentRegistry {
     pub fn insert_agent(&mut self, identity: AgentIdentity) -> Option<AgentIdentity> {
         self.agents.insert(identity.name.clone(), identity)

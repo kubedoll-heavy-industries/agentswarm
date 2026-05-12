@@ -28,7 +28,8 @@
   common persisted handle model for Pi and Claude SDK multi-step sessions
 - UCAN auth implemented but not enforced on network ingress
 - No cross-node task delegation — P2P is only local
-- No examples, no user-facing documentation
+- User-facing documentation added for bootstrap, key storage, MCP usage, and agent
+  lifecycle; examples and operational docs are now in `docs/`
 - No metrics or operational visibility
 
 ---

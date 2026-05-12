@@ -52,15 +52,29 @@ AgentSwarm creates local harness state under `.agentswarm/`, including
 runtime bindings and local key material. That directory is intentionally
 ignored by git and should not be committed.
 
+## Documentation
+
+- [Usage guide](docs/src/content/docs/usage.md) — agent bootstrap, key storage,
+  MCP usage, and agent registry workflows.
+- [Documentation site](docs/) — Starlight source in `docs/` that publishes to
+  Cloudflare Pages.
+- [Roadmap](ROADMAP.md) — planned milestones and execution tracks.
+
 ## MCP Dogfood
 
 The current MCP entrypoint is:
 
 ```bash
-agentswarm mcp codex-app-server
+agentswarm mcp serve
 ```
 
 It exposes Codex app-server tools under `agents.*` and OpenCode tools under
 `opencode.*`. OpenCode MCP results are compact by default. Use
 `includeDetails` for identity/runtime details and `includeRaw` for persisted or
 provider-specific payloads.
+
+Legacy command:
+
+```bash
+agentswarm mcp codex-app-server
+```

@@ -1,0 +1,35 @@
+name: Docs
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: corepack enable pnpm
+      - name: Install docs dependencies
+        if: ${{ hashFiles('docs/pnpm-lock.yaml') != '' }}
+        run: pnpm install --frozen-lockfile
+        working-directory: docs
+      - name: Build docs
+        if: ${{ hashFiles('docs/pnpm-lock.yaml') != '' }}
+        run: pnpm run build
+        working-directory: docs
+      - name: Skip until docs lockfile exists
+        if: ${{ hashFiles('docs/pnpm-lock.yaml') == '' }}
+        run: |
+          echo "docs/pnpm-lock.yaml is not committed yet; skipping docs build."
+          echo "Generate it only through the hardened pnpm policy in docs/pnpm-workspace.yaml."

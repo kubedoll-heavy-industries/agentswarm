@@ -14,6 +14,9 @@ pub enum RegistryError {
     #[error("agent {alias} already exists")]
     AlreadyExists { alias: String },
 
+    #[error("DID {did} is already registered as agent {alias}")]
+    DidAlreadyExists { did: String, alias: String },
+
     #[error("encoding error: {0}")]
     Encoding(#[from] serde_json::Error),
 

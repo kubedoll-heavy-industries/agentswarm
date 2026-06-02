@@ -10,7 +10,9 @@
 //! `alsoKnownAs` field, maintaining identity continuity across key rotations.
 
 use libp2p_identity::{Keypair, PeerId, PublicKey};
-use zeroize::Zeroize;
+
+#[cfg(test)]
+use std::cell::Cell;
 
 use crate::document::DidDocument;
 use crate::error::{DidError, DidResult};
@@ -105,10 +107,51 @@ impl Default for Ed25519KeyManager {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCRUBBED_KEYPAIR_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn scrubbed_keypair_count_for_test() -> usize {
+    SCRUBBED_KEYPAIR_COUNT.with(Cell::get)
+}
+
+#[cfg(test)]
+fn reset_scrubbed_keypair_count_for_test() {
+    SCRUBBED_KEYPAIR_COUNT.with(|count| count.set(0));
+}
+
+fn scrub_keypair(keypair: Keypair) {
+    #[cfg(test)]
+    SCRUBBED_KEYPAIR_COUNT.with(|count| count.set(count.get() + 1));
+
+    if let Ok(ed25519_keypair) = keypair.try_into_ed25519() {
+        // The upstream Ed25519 signing key zeroizes its private bytes on Drop.
+        // Consume manager-owned keypairs here so replacement, eviction, and
+        // manager Drop all cross the same explicit secret-disposal boundary.
+        drop(ed25519_keypair);
+    }
+}
+
+impl Drop for Ed25519KeyManager {
+    fn drop(&mut self) {
+        if let Some(active) = self.active.take() {
+            scrub_keypair(active);
+        }
+
+        for previous in self.previous.drain(..) {
+            scrub_keypair(previous);
+        }
+    }
+}
+
 impl KeyManager for Ed25519KeyManager {
     fn generate(&mut self) -> DidResult<()> {
         let keypair = Keypair::generate_ed25519();
-        self.active = Some(keypair);
+        if let Some(old_active) = self.active.replace(keypair) {
+            scrub_keypair(old_active);
+        }
         Ok(())
     }
 
@@ -135,10 +178,7 @@ impl KeyManager for Ed25519KeyManager {
         // Evict oldest if at capacity.
         if self.previous.len() >= self.max_previous {
             let evicted = self.previous.remove(0);
-            if let Ok(ed_kp) = evicted.try_into_ed25519() {
-                let mut secret: [u8; 32] = ed_kp.secret().as_ref().try_into().unwrap_or([0u8; 32]);
-                secret.zeroize();
-            }
+            scrub_keypair(evicted);
         }
         self.previous.push(old);
 
@@ -193,6 +233,7 @@ mod tests {
 
     #[test]
     fn test_generate_replaces_active() {
+        reset_scrubbed_keypair_count_for_test();
         let mut mgr = Ed25519KeyManager::generate_new().unwrap();
         let peer_id1 = mgr.peer_id().unwrap();
 
@@ -202,6 +243,7 @@ mod tests {
         assert_ne!(peer_id1, peer_id2);
         // generate() does not push to history (that's rotate's job)
         assert_eq!(mgr.previous_key_count(), 0);
+        assert_eq!(scrubbed_keypair_count_for_test(), 1);
     }
 
     #[test]
@@ -245,6 +287,7 @@ mod tests {
 
     #[test]
     fn test_rotate_evicts_oldest_at_capacity() {
+        reset_scrubbed_keypair_count_for_test();
         let mut mgr = Ed25519KeyManager::generate_new().unwrap();
 
         // Rotate more than the default max.
@@ -254,6 +297,21 @@ mod tests {
 
         // Previous keys should be capped.
         assert!(mgr.previous_key_count() <= DEFAULT_MAX_PREVIOUS_KEYS);
+        assert_eq!(scrubbed_keypair_count_for_test(), 4);
+    }
+
+    #[test]
+    fn test_drop_scrubs_active_and_previous_keypairs() {
+        reset_scrubbed_keypair_count_for_test();
+        let mut mgr = Ed25519KeyManager::generate_new().unwrap();
+
+        mgr.rotate().unwrap();
+        mgr.rotate().unwrap();
+        assert_eq!(mgr.previous_key_count(), 2);
+
+        drop(mgr);
+
+        assert_eq!(scrubbed_keypair_count_for_test(), 3);
     }
 
     #[test]

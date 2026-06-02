@@ -47,6 +47,7 @@ dependencies = [
  "agentswarm-registry",
  "agentswarm-runtime",
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "libp2p",

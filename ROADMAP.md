@@ -1,5 +1,23 @@
 # AgentSwarm Roadmap
 
+## Next Quarter Execution Plan
+
+The next quarter focuses on making AgentSwarm a reliable local multi-harness
+control plane before expanding graph execution or network delegation.
+
+Execution order:
+
+1. Registry/MCP coherence and stale-state recovery
+2. Codex app-server initialization and message-back
+3. HarnessAdapter contract freeze and fake conformance
+4. OpenCode reference adapter
+5. Codex adapter parity and approval/user-input handling
+6. Runnable node and release readiness
+
+Capacity model: run one focused team of roughly eight agents at a time, with
+disjoint implementation lanes and a standing review/risk lane. See
+`docs/src/content/docs/quarter-roadmap.md` for the detailed 12-week plan.
+
 ## Current State (Milestone 0: Foundation)
 
 **Completed:**
@@ -10,26 +28,28 @@
 - Harness-neutral `AgentIdentity` and `RuntimeBinding` model for separating
   stable DID/PeerId-backed agents from disposable harness sessions
 - OpenCode harness adapter for local agent orchestration, including persisted
-  DID-backed worker aliases, initial workspace SSE response streaming, and a
-  single-command `delegate` dogfood path plus handle-first MCP tools for
-  delegate/wait/transcript/trace/diff without inline stream dumping, with
-  detail/raw payloads behind explicit opt-in flags
+  DID-backed worker aliases, workspace SSE response streaming, handle-first MCP
+  delegation flows, and explicit opt-in detail/raw payloads
 - Codex app-server persisted thread orchestration with DID-backed aliases,
   runtime bindings, legacy thread-state migration, observation cursors,
-  catchup/transcript/trace reads, and an MCP stdio handle surface
+  catchup/transcript/trace reads, and unified MCP handle tools
 - Pi RPC and Claude SDK sidecar adapter slices
 - LLM integration via rig-core
+- Machine-readable conformance and evidence reporting for MCP, node, harness,
+  docs, supply-chain, and release-binary gates
+- Bounded runnable-node and two-node delegation smoke coverage with scoped
+  remote failure semantics
 - Harness-focused tests passing, clippy clean
 
 **Known Gaps:**
-- `agentswarm run` is a TODO stub — no runnable node
 - No agent graph composition (can't chain/branch agents)
-- Harness adapters do not yet share conformance tests, live smoke gates, or a
-  common persisted handle model for Pi and Claude SDK multi-step sessions
-- UCAN auth implemented but not enforced on network ingress
-- No cross-node task delegation — P2P is only local
-- No examples, no user-facing documentation
-- No metrics or operational visibility
+- Pi and Claude SDK artifacts/streaming/parity remain `partial` pending stronger
+  fixture/live evidence for stable claims
+- User-facing documentation added for bootstrap, key storage, MCP usage, and agent
+  lifecycle; examples and operational docs are now in `docs/`
+- No multi-hop distributed scheduling
+- No production-grade cross-node observability
+- No graph execution runtime or persistent workflow checkpointing
 
 ---
 
@@ -93,9 +113,10 @@ planes are the execution source of truth.
   Unix socket, `start` root thread, `attach` known thread IDs, `spawn`/`fork`
   workers, `send`, `steer`, `wait`, `catchup`, `transcript`, `trace`,
   `status`, and `review`.
-- Keep `agentswarm mcp codex-app-server` aligned with the same state and core
-  operations so MCP clients get stable handles and compact tool text instead of
-  shell-oriented flows or large inline JSON dumps.
+- Keep the deprecated `agentswarm mcp codex-app-server` compatibility alias
+  aligned with `agentswarm mcp serve` so MCP clients get stable handles and
+  compact tool text instead of shell-oriented flows or large inline JSON dumps;
+  expose in-flight Codex steering through the unified `agentswarm.steer` tool.
 - Keep Codex persisted root/worker aliases on the shared `AgentIdentity` plus
   `RuntimeBindingKind::CodexAppServer` model; raw thread IDs stay disposable
   harness handles.

@@ -4,8 +4,10 @@
 //! and a SQLite-backed store (for durability across restarts).
 
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use async_trait::async_trait;
+use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::Row;
 use tokio::sync::Mutex;
 
@@ -118,9 +120,10 @@ impl SqliteTaskStore {
     /// Returns `RuntimeError` if the database cannot be opened or the
     /// schema migration fails.
     pub async fn open(path: &str) -> Result<Self, RuntimeError> {
+        let options = sqlite_connect_options(path)?;
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(path)
+            .connect_with(options)
             .await
             .map_err(|e| RuntimeError::AgentError(format!("sqlite connect: {e}")))?;
 
@@ -197,6 +200,23 @@ impl SqliteTaskStore {
             metadata,
         })
     }
+}
+
+fn sqlite_connect_options(path: &str) -> Result<SqliteConnectOptions, RuntimeError> {
+    if path == ":memory:" {
+        return SqliteConnectOptions::from_str("sqlite::memory:")
+            .map_err(|e| RuntimeError::AgentError(format!("sqlite options: {e}")));
+    }
+
+    if path.starts_with("sqlite:") {
+        return SqliteConnectOptions::from_str(path)
+            .map(|options| options.create_if_missing(true))
+            .map_err(|e| RuntimeError::AgentError(format!("sqlite options: {e}")));
+    }
+
+    Ok(SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true))
 }
 
 fn sql_err(e: sqlx::Error) -> RuntimeError {
@@ -419,5 +439,24 @@ mod tests {
         let fetched = store.get("task-1").await.unwrap().unwrap();
         // Verify CID-based message_id roundtrips correctly
         assert_eq!(fetched.history[0].message_id, task.history[0].message_id);
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_file_open_creates_missing_database() {
+        let tmpdir = std::env::temp_dir().join(format!(
+            "agentswarm-runtime-store-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmpdir).unwrap();
+        let db_path = tmpdir.join("tasks.db");
+        let store = SqliteTaskStore::open(db_path.to_str().unwrap()).await.unwrap();
+
+        assert!(db_path.exists());
+        assert!(store.is_empty().await);
+        std::fs::remove_dir_all(tmpdir).unwrap();
     }
 }

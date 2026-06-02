@@ -2,6 +2,8 @@ pub mod agent;
 pub mod auth;
 pub mod claude_sdk;
 pub mod codex_app_server;
+pub mod conformance;
+pub mod cursor;
 pub mod error;
 pub mod executor;
 pub mod harness;

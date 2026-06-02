@@ -11,8 +11,8 @@ The current focus is practical local orchestration:
 - OpenCode workers addressed through persisted AgentSwarm aliases
 - Codex app-server thread orchestration with catchup, transcript, and trace
   reads
-- Progressive-disclosure MCP tools for spawning, sending, waiting, and
-  inspecting agents without inline transcript dumps
+- Progressive-disclosure MCP tools for spawning, sending, steering, aborting,
+  retrying, waiting, and inspecting agents without inline transcript dumps
 - libp2p and A2A protocol crates that will become the network substrate once
   the local harness contract stabilizes
 
@@ -52,15 +52,33 @@ AgentSwarm creates local harness state under `.agentswarm/`, including
 runtime bindings and local key material. That directory is intentionally
 ignored by git and should not be committed.
 
+## Documentation
+
+- [Usage guide](docs/src/content/docs/usage.md) — agent bootstrap, key storage,
+  MCP usage, and agent registry workflows.
+- [Documentation site](docs/) — Starlight source in `docs/` that publishes to
+  Cloudflare Pages.
+- [Roadmap](ROADMAP.md) — planned milestones and execution tracks.
+
 ## MCP Dogfood
 
 The current MCP entrypoint is:
 
 ```bash
+agentswarm mcp serve
+```
+
+It exposes the preferred unified `agentswarm.*` tools plus legacy Codex
+app-server tools under `agents.*` and legacy OpenCode tools under
+`opencode.*`. MCP results are compact by default. Use `includeDetails` for
+identity/runtime details and `includeRaw` for persisted or provider-specific
+payloads where a tool supports those flags.
+
+Compatibility alias (deprecated):
+
+```bash
 agentswarm mcp codex-app-server
 ```
 
-It exposes Codex app-server tools under `agents.*` and OpenCode tools under
-`opencode.*`. OpenCode MCP results are compact by default. Use
-`includeDetails` for identity/runtime details and `includeRaw` for persisted or
-provider-specific payloads.
+Use this only for transition windows; all new MCP client wiring should use
+`agentswarm mcp serve`.

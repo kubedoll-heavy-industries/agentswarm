@@ -112,7 +112,9 @@ impl TaskExecutor {
             let agent_did = &self.agent.agent_card().did;
             let resource = format!("a2a://{agent_did}/tasks");
             let action = match request.method {
-                A2AMethod::SendMessage | A2AMethod::SendStreamingMessage => "a2a/invoke",
+                A2AMethod::SendMessage
+                | A2AMethod::SendStreamingMessage
+                | A2AMethod::CancelTask => "a2a/invoke",
                 _ => "a2a/read",
             };
             if let Err(e) = auth

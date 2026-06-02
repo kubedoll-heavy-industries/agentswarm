@@ -120,6 +120,65 @@ async fn register_already_exists_errors() {
 }
 
 #[tokio::test]
+async fn register_duplicate_did_errors() {
+    let (registry, _tmp) = open_registry().await;
+    let id = identity("coder");
+    let mut duplicate = id.clone();
+    duplicate.name = "reviewer".into();
+    let bind = binding("coder", "opencode", None);
+    let duplicate_bind = RuntimeBindingV1 {
+        id: "binding_reviewer_opencode".into(),
+        agent_id: duplicate.id.clone(),
+        agent_did: duplicate.did.clone(),
+        external_id: "session_reviewer_opencode".into(),
+        ..binding("reviewer", "opencode", None)
+    };
+
+    registry
+        .register_agent("coder", id, AgentPolicy::default(), bind)
+        .await
+        .expect("register");
+
+    let result = registry
+        .register_agent(
+            "reviewer",
+            duplicate,
+            AgentPolicy::default(),
+            duplicate_bind,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(RegistryError::DidAlreadyExists { .. })
+    ));
+}
+
+#[tokio::test]
+async fn register_with_display_name_persists() {
+    let (registry, _tmp) = open_registry().await;
+    let id = identity("coder");
+    let bind = binding("coder", "opencode", None);
+
+    registry
+        .register_agent_with_display_name(
+            "coder",
+            id,
+            AgentPolicy::default(),
+            bind,
+            Some("Code Reviewer".into()),
+        )
+        .await
+        .expect("register");
+
+    let fetched = registry
+        .get_agent("coder")
+        .await
+        .expect("get")
+        .expect("present");
+    assert_eq!(fetched.display_name.as_deref(), Some("Code Reviewer"));
+}
+
+#[tokio::test]
 async fn multi_binding_per_alias() {
     let (registry, _tmp) = open_registry().await;
     let id = identity("coder");

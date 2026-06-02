@@ -1,4 +1,6 @@
 /target/
+node_modules/
+docs/node_modules/
 
 # Local AgentSwarm/Codex/OpenCode state. These files may contain session IDs,
 # local DIDs, libp2p keys, transcripts, and harness runtime bindings.

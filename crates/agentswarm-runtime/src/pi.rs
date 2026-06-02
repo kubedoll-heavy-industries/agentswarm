@@ -23,9 +23,10 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::error::RuntimeError;
+use crate::events::{EventBus, EventStore, HarnessEvent, HarnessEventKind};
 use crate::harness::{
-    AgentHandle, AgentId, AgentMessage, ArtifactRef, HarnessAdapter, HarnessStatus, MessageId,
-    SendOptions, SpawnSpec, TargetStatus, TeamHandle, TeamId, TeamSpec, TerminationMode,
+    AgentHandle, AgentId, AgentMessage, ArtifactRef, ArtifactStore, HarnessAdapter, HarnessStatus,
+    MessageId, SendOptions, SpawnSpec, TargetStatus, TeamHandle, TeamId, TeamSpec, TerminationMode,
     WaitResult,
 };
 
@@ -436,6 +437,9 @@ pub struct PiAdapter {
     config: PiConfig,
     teams: Mutex<HashMap<TeamId, PiTeamRecord>>,
     agents: Mutex<HashMap<AgentId, PiAgentRecord>>,
+    bus: EventBus,
+    store: EventStore,
+    artifact_store: ArtifactStore,
 }
 
 impl PiAdapter {
@@ -444,11 +448,36 @@ impl PiAdapter {
             config,
             teams: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
+            bus: EventBus::default(),
+            store: EventStore::default(),
+            artifact_store: ArtifactStore::default(),
         }
     }
 
     pub fn default_rpc() -> Self {
         Self::new(PiConfig::default())
+    }
+
+    pub fn with_event_store(mut self, store: EventStore) -> Self {
+        self.store = store;
+        self
+    }
+
+    pub fn with_artifact_store(mut self, store: ArtifactStore) -> Self {
+        self.artifact_store = store;
+        self
+    }
+
+    fn emit(&self, agent_id: &AgentId, kind: HarnessEventKind, payload: Value) {
+        let event = HarnessEvent {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            kind,
+            source: "pi".to_string(),
+            agent_id: agent_id.clone(),
+            payload,
+        };
+        self.bus.publish(event.clone());
+        self.store.append(agent_id, event);
     }
 
     async fn team_record(&self, team_id: &TeamId) -> Result<PiTeamRecord, RuntimeError> {
@@ -488,6 +517,18 @@ impl Default for PiAdapter {
 
 #[async_trait]
 impl HarnessAdapter for PiAdapter {
+    fn event_bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    fn event_store(&self) -> &EventStore {
+        &self.store
+    }
+
+    fn artifact_store(&self) -> &ArtifactStore {
+        &self.artifact_store
+    }
+
     async fn create_team(&self, spec: TeamSpec) -> Result<TeamHandle, RuntimeError> {
         let title = spec.title.clone().unwrap_or_else(|| spec.name.clone());
         let (client, response, state) = self.spawn_client_session(None).await?;
@@ -562,6 +603,20 @@ impl HarnessAdapter for PiAdapter {
             },
         );
 
+        self.emit(
+            &handle.id,
+            HarnessEventKind::StatusChange {
+                previous: None,
+                current: HarnessStatus::Idle,
+            },
+            json!({
+                "pi": {
+                    "sessionId": &handle.external_id,
+                    "event": "agent.spawned",
+                }
+            }),
+        );
+
         if let Some(prompt) = spec.prompt {
             let message = AgentMessage {
                 text: prompt,
@@ -583,7 +638,7 @@ impl HarnessAdapter for PiAdapter {
         options: SendOptions,
     ) -> Result<MessageId, RuntimeError> {
         let record = self.agent_record(agent_id).await?;
-        if options.interrupt {
+        let message_id = if options.interrupt {
             record.client.steer(message.text).await
         } else if message.no_reply {
             record.client.follow_up(message.text).await
@@ -592,7 +647,24 @@ impl HarnessAdapter for PiAdapter {
                 .client
                 .prompt(message.text, Some(PiStreamingBehavior::FollowUp))
                 .await
-        }
+        }?;
+
+        self.emit(
+            agent_id,
+            HarnessEventKind::StatusChange {
+                previous: None,
+                current: HarnessStatus::Busy,
+            },
+            json!({
+                "pi": {
+                    "sessionId": &record._handle.external_id,
+                    "messageId": &message_id.0,
+                    "event": "prompt.sent",
+                }
+            }),
+        );
+
+        Ok(message_id)
     }
 
     async fn wait(
@@ -614,6 +686,25 @@ impl HarnessAdapter for PiAdapter {
             }
 
             if all_final {
+                for status in &statuses {
+                    if status.status.is_final_for_wait() {
+                        self.emit(
+                            &status.agent_id,
+                            HarnessEventKind::StatusChange {
+                                previous: None,
+                                current: status.status.clone(),
+                            },
+                            json!({ "pi": { "event": "wait.status" } }),
+                        );
+                        self.emit(
+                            &status.agent_id,
+                            HarnessEventKind::Completion {
+                                status: status.status.clone(),
+                            },
+                            json!({ "pi": { "event": "wait.final" } }),
+                        );
+                    }
+                }
                 return Ok(WaitResult {
                     statuses,
                     timed_out: false,
@@ -644,7 +735,32 @@ impl HarnessAdapter for PiAdapter {
         let record = self.agent_record(target).await?;
         let previous = self.status(target).await?;
         let _ = record.client.abort().await;
-        Ok(previous)
+        self.emit(
+            target,
+            HarnessEventKind::StatusChange {
+                previous: Some(previous.clone()),
+                current: HarnessStatus::Idle,
+            },
+            json!({
+                "pi": {
+                    "sessionId": &record._handle.external_id,
+                    "event": "terminate.status",
+                }
+            }),
+        );
+        self.emit(
+            target,
+            HarnessEventKind::Completion {
+                status: HarnessStatus::Idle,
+            },
+            json!({
+                "pi": {
+                    "sessionId": &record._handle.external_id,
+                    "event": "terminate.completion",
+                }
+            }),
+        );
+        Ok(HarnessStatus::Idle)
     }
 
     async fn artifacts(&self, target: &AgentId) -> Result<Vec<ArtifactRef>, RuntimeError> {
@@ -676,6 +792,9 @@ impl HarnessAdapter for PiAdapter {
             });
         }
 
+        for artifact in artifacts.iter().cloned() {
+            self.artifact_store.append(artifact);
+        }
         Ok(artifacts)
     }
 }

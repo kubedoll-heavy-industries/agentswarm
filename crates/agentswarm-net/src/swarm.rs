@@ -249,7 +249,7 @@ pub async fn start(
             libp2p::noise::Config::new,
             libp2p::yamux::Config::default,
         )
-        .map_err(|e| NetError::Transport(e.to_string()))?
+        .map_err(|e| NetError::Transport(format!("{:?}", e)))?
         .with_quic()
         .with_behaviour(
             |key| -> Result<SwarmBehaviour, Box<dyn std::error::Error + Send + Sync>> {
@@ -286,13 +286,21 @@ pub async fn start(
                 })
             },
         )
-        .map_err(|e| NetError::Transport(e.to_string()))?
+        .map_err(|e| NetError::Transport(format!("{:?}", e)))?
         .build();
 
     for addr in &config.listen_addrs {
+        let listen_error = format!("{:?}", addr);
         swarm
             .listen_on(addr.clone())
-            .map_err(|e| NetError::Listen(e.to_string()))?;
+            .map_err(|e| {
+                let reason = e.to_string();
+                NetError::Listen(format!(
+                    "{:?} ({})",
+                    listen_error,
+                    if reason.is_empty() { format!("{e:?}") } else { reason }
+                ))
+            })?;
     }
 
     for channel in [topics::AGENT_CARDS, topics::TASKS, topics::MESSAGES] {

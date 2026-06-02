@@ -19,9 +19,10 @@ use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 use crate::error::RuntimeError;
+use crate::events::{EventBus, EventStore, FileChangeKind, HarnessEvent, HarnessEventKind};
 use crate::harness::{
-    AgentHandle, AgentId, AgentMessage, ArtifactRef, HarnessAdapter, HarnessStatus, MessageId,
-    SendOptions, SpawnSpec, TargetStatus, TeamHandle, TeamId, TeamSpec, TerminationMode,
+    AgentHandle, AgentId, AgentMessage, ArtifactRef, ArtifactStore, HarnessAdapter, HarnessStatus,
+    MessageId, SendOptions, SpawnSpec, TargetStatus, TeamHandle, TeamId, TeamSpec, TerminationMode,
     WaitResult,
 };
 
@@ -63,7 +64,8 @@ impl CodexAppServerClient {
     pub async fn spawn_with_options(
         options: CodexAppServerSpawnOptions,
     ) -> Result<Self, RuntimeError> {
-        let mut command = Command::new(options.bin.as_deref().unwrap_or("codex"));
+        let bin = options.bin.as_deref().unwrap_or("codex");
+        let mut command = Command::new(bin);
         command.arg("app-server");
         if options.args.is_empty() {
             command.args(["--listen", "stdio://"]);
@@ -77,7 +79,12 @@ impl CodexAppServerClient {
 
         let mut child = command
             .spawn()
-            .map_err(|e| RuntimeError::AgentError(format!("spawn codex app-server: {e}")))?;
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => RuntimeError::AgentError(format!(
+                    "codex app-server binary `{bin}` was not found; install the Codex CLI or pass the correct binary path with --bin"
+                )),
+                _ => RuntimeError::AgentError(format!("spawn codex app-server `{bin}`: {error}")),
+            })?;
         let stdout = child.stdout.take().ok_or_else(|| {
             RuntimeError::AgentError("codex app-server stdout unavailable".into())
         })?;
@@ -556,6 +563,7 @@ pub enum CodexTurnStatus {
 struct CodexAgentRecord {
     handle: AgentHandle,
     last_turn_id: Option<String>,
+    observed_notifications: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -568,6 +576,9 @@ pub struct CodexAppServerAdapter {
     client: CodexAppServerClient,
     teams: Mutex<HashMap<TeamId, CodexTeamRecord>>,
     agents: Mutex<HashMap<AgentId, CodexAgentRecord>>,
+    bus: EventBus,
+    store: EventStore,
+    artifact_store: ArtifactStore,
     poll_interval: Duration,
 }
 
@@ -583,6 +594,9 @@ impl CodexAppServerAdapter {
             client,
             teams: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
+            bus: EventBus::default(),
+            store: EventStore::default(),
+            artifact_store: ArtifactStore::default(),
             poll_interval: Duration::from_millis(250),
         }
     }
@@ -593,6 +607,16 @@ impl CodexAppServerAdapter {
 
     pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
         self.poll_interval = poll_interval;
+        self
+    }
+
+    pub fn with_event_store(mut self, store: EventStore) -> Self {
+        self.store = store;
+        self
+    }
+
+    pub fn with_artifact_store(mut self, store: ArtifactStore) -> Self {
+        self.artifact_store = store;
         self
     }
 
@@ -629,10 +653,88 @@ impl CodexAppServerAdapter {
             Err(_) => Ok(HarnessStatus::Unknown("unavailable".into())),
         }
     }
+
+    fn emit(&self, agent_id: &AgentId, kind: HarnessEventKind, payload: Value) {
+        let event = HarnessEvent {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            kind,
+            source: "codex_app_server".to_string(),
+            agent_id: agent_id.clone(),
+            payload,
+        };
+        self.bus.publish(event.clone());
+        self.store.append(agent_id, event);
+    }
+
+    async fn emit_artifact_events(&self, agent_id: &AgentId) -> Result<(), RuntimeError> {
+        let record = self.agent_record(agent_id).await?;
+        for payload in self.client.artifacts(&record.handle.external_id).await {
+            for path in codex_file_change_paths(&payload) {
+                self.emit(
+                    agent_id,
+                    HarnessEventKind::FileChange {
+                        path,
+                        change: FileChangeKind::Modified,
+                    },
+                    json!({
+                        "codex": {
+                            "threadID": &record.handle.external_id,
+                            "event": "artifact.fileChange",
+                            "raw": payload,
+                        }
+                    }),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn emit_new_notification_events(&self, agent_id: &AgentId) -> Result<(), RuntimeError> {
+        let (thread_id, start_index) = {
+            let agents = self.agents.lock().await;
+            let record = agents.get(agent_id).ok_or_else(|| {
+                RuntimeError::AgentError(format!("unknown agent: {}", agent_id.0))
+            })?;
+            (
+                record.handle.external_id.clone(),
+                record.observed_notifications,
+            )
+        };
+        let notifications = self.client.raw_notifications().await;
+        for notification in notifications.iter().skip(start_index) {
+            let method = notification
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let params = notification.get("params").unwrap_or(&Value::Null);
+            if extract_thread_id(params) != Some(thread_id.as_str()) {
+                continue;
+            }
+            if let Some((kind, payload)) = codex_blocking_notification_event(method, params) {
+                self.emit(agent_id, kind, payload);
+            }
+        }
+        if let Some(record) = self.agents.lock().await.get_mut(agent_id) {
+            record.observed_notifications = notifications.len();
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl HarnessAdapter for CodexAppServerAdapter {
+    fn event_bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    fn event_store(&self) -> &EventStore {
+        &self.store
+    }
+
+    fn artifact_store(&self) -> &ArtifactStore {
+        &self.artifact_store
+    }
+
     async fn create_team(&self, spec: TeamSpec) -> Result<TeamHandle, RuntimeError> {
         let title = spec.title.clone().unwrap_or_else(|| spec.name.clone());
         let workspace_id = spec.workspace_id.clone();
@@ -698,7 +800,21 @@ impl HarnessAdapter for CodexAppServerAdapter {
             CodexAgentRecord {
                 handle: handle.clone(),
                 last_turn_id: None,
+                observed_notifications: 0,
             },
+        );
+        self.emit(
+            &handle.id,
+            HarnessEventKind::StatusChange {
+                previous: None,
+                current: HarnessStatus::Idle,
+            },
+            json!({
+                "codex": {
+                    "threadID": &handle.external_id,
+                    "event": "agent.spawned",
+                }
+            }),
         );
 
         if let Some(prompt) = spec.prompt {
@@ -744,6 +860,20 @@ impl HarnessAdapter for CodexAppServerAdapter {
             )
             .await?;
         self.set_last_turn(agent_id, turn.id.clone()).await;
+        self.emit(
+            agent_id,
+            HarnessEventKind::StatusChange {
+                previous: None,
+                current: HarnessStatus::Busy,
+            },
+            json!({
+                "codex": {
+                    "threadID": &record.handle.external_id,
+                    "turnID": &turn.id,
+                    "event": "turn.started",
+                }
+            }),
+        );
         Ok(MessageId(turn.id))
     }
 
@@ -752,12 +882,19 @@ impl HarnessAdapter for CodexAppServerAdapter {
         targets: &[AgentId],
         timeout: Duration,
     ) -> Result<WaitResult, RuntimeError> {
+        if targets.is_empty() {
+            return Ok(WaitResult {
+                statuses: Vec::new(),
+                timed_out: false,
+            });
+        }
         let deadline = Instant::now() + timeout;
         loop {
             let mut statuses = Vec::with_capacity(targets.len());
             let mut all_final = !targets.is_empty();
             for target in targets {
                 let record = self.agent_record(target).await?;
+                self.emit_new_notification_events(target).await?;
                 let completed = if let Some(turn_id) = record.last_turn_id.as_deref() {
                     self.client
                         .wait_for_completed_turn(
@@ -782,6 +919,34 @@ impl HarnessAdapter for CodexAppServerAdapter {
             }
 
             if all_final {
+                for status in &statuses {
+                    if status.status.is_final_for_wait() {
+                        self.emit(
+                            &status.agent_id,
+                            HarnessEventKind::StatusChange {
+                                previous: None,
+                                current: status.status.clone(),
+                            },
+                            json!({
+                                "codex": {
+                                    "event": "wait.status",
+                                }
+                            }),
+                        );
+                        self.emit(
+                            &status.agent_id,
+                            HarnessEventKind::Completion {
+                                status: status.status.clone(),
+                            },
+                            json!({
+                                "codex": {
+                                    "event": "wait.final",
+                                }
+                            }),
+                        );
+                        self.emit_artifact_events(&status.agent_id).await?;
+                    }
+                }
                 return Ok(WaitResult {
                     statuses,
                     timed_out: false,
@@ -819,12 +984,37 @@ impl HarnessAdapter for CodexAppServerAdapter {
                 .turn_interrupt(&record.handle.external_id, &turn_id)
                 .await?;
         }
-        Ok(status)
+        self.emit(
+            target,
+            HarnessEventKind::StatusChange {
+                previous: Some(status),
+                current: HarnessStatus::Idle,
+            },
+            json!({
+                "codex": {
+                    "threadID": &record.handle.external_id,
+                    "event": "terminate.status",
+                }
+            }),
+        );
+        self.emit(
+            target,
+            HarnessEventKind::Completion {
+                status: HarnessStatus::Idle,
+            },
+            json!({
+                "codex": {
+                    "threadID": &record.handle.external_id,
+                    "event": "terminate.completion",
+                }
+            }),
+        );
+        Ok(HarnessStatus::Idle)
     }
 
     async fn artifacts(&self, target: &AgentId) -> Result<Vec<ArtifactRef>, RuntimeError> {
         let record = self.agent_record(target).await?;
-        Ok(self
+        let artifacts = self
             .client
             .artifacts(&record.handle.external_id)
             .await
@@ -834,7 +1024,11 @@ impl HarnessAdapter for CodexAppServerAdapter {
                 target_id: target.clone(),
                 payload,
             })
-            .collect())
+            .collect::<Vec<_>>();
+        for artifact in artifacts.iter().cloned() {
+            self.artifact_store.append(artifact);
+        }
+        Ok(artifacts)
     }
 }
 
@@ -1073,6 +1267,75 @@ fn is_artifact_notification(method: &str) -> bool {
         || method.starts_with("command/")
 }
 
+fn codex_file_change_paths(payload: &Value) -> Vec<String> {
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !method.contains("fileChange") {
+        return Vec::new();
+    }
+
+    let params = payload.get("params").unwrap_or(&Value::Null);
+    let mut paths = Vec::new();
+    if let Some(path) = params.get("path").and_then(Value::as_str) {
+        paths.push(path.to_string());
+    }
+    if let Some(path) = params
+        .get("item")
+        .and_then(|item| item.get("path"))
+        .and_then(Value::as_str)
+    {
+        paths.push(path.to_string());
+    }
+    if let Some(changes) = params.get("changes").and_then(Value::as_array) {
+        for change in changes {
+            if let Some(path) = change.get("path").and_then(Value::as_str) {
+                paths.push(path.to_string());
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn codex_blocking_notification_event(
+    method: &str,
+    params: &Value,
+) -> Option<(HarnessEventKind, Value)> {
+    let normalized = method.replace(['-', '_'], "/").to_ascii_lowercase();
+    let action = if normalized.contains("approval") {
+        "approval"
+    } else if normalized.contains("permission") {
+        "permission"
+    } else if normalized.contains("userinput") || normalized.contains("user/input") {
+        "user_input"
+    } else if normalized.contains("dynamic") && normalized.contains("tool") {
+        "dynamic_tool"
+    } else {
+        return None;
+    };
+
+    Some((
+        HarnessEventKind::PermissionRequest {
+            action: action.to_string(),
+            context: json!({
+                "codex": {
+                    "method": method,
+                    "params": params,
+                }
+            }),
+        },
+        json!({
+            "codex": {
+                "event": "blocking.notification",
+                "method": method,
+            }
+        }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,6 +1434,25 @@ mod tests {
 
         let error = result.unwrap_err().to_string();
         assert!(error.contains("codex app-server transport closed"));
+    }
+
+    #[tokio::test]
+    async fn spawn_reports_missing_codex_binary_actionably() {
+        let result = CodexAppServerClient::spawn_with_options(CodexAppServerSpawnOptions {
+            bin: Some("__agentswarm_missing_codex_binary__".to_string()),
+            args: Vec::new(),
+        })
+        .await;
+        let error = match result {
+            Ok(_) => panic!("missing codex binary unexpectedly spawned"),
+            Err(error) => error.to_string(),
+        };
+
+        assert!(error.contains(
+            "codex app-server binary `__agentswarm_missing_codex_binary__` was not found"
+        ));
+        assert!(error.contains("install the Codex CLI"));
+        assert!(!error.contains("os error 2"));
     }
 
     #[tokio::test]
@@ -1311,6 +1593,14 @@ mod tests {
                             .await
                             .unwrap();
                         server_write
+                            .write_all(format!("{}\n", json!({"method": "item/fileChange/patchUpdated", "params": {"threadId": request["params"]["threadId"], "turnId": "turn_1", "itemId": "item_1", "changes": [{"path": "src/lib.rs"}]}})).as_bytes())
+                            .await
+                            .unwrap();
+                        server_write
+                            .write_all(format!("{}\n", json!({"method": "approval/requested", "params": {"threadId": request["params"]["threadId"], "turnId": "turn_1", "reason": "shell"}})).as_bytes())
+                            .await
+                            .unwrap();
+                        server_write
                             .write_all(format!("{}\n", json!({"method": "turn/completed", "params": {"threadId": request["params"]["threadId"], "turn": fake_turn("turn_1", "completed")}})).as_bytes())
                             .await
                             .unwrap();
@@ -1370,6 +1660,51 @@ mod tests {
             .unwrap();
         assert!(!wait.timed_out);
         assert_eq!(wait.statuses[0].status, HarnessStatus::Idle);
+
+        let events = adapter.event_store().get(&agent.id);
+        assert!(
+            events.iter().any(|event| matches!(
+                event.kind,
+                HarnessEventKind::StatusChange {
+                    current: HarnessStatus::Busy,
+                    ..
+                }
+            )),
+            "send_message should emit Busy status"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event.kind,
+                HarnessEventKind::Completion {
+                    status: HarnessStatus::Idle
+                }
+            )),
+            "wait should emit terminal completion"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event.kind,
+                HarnessEventKind::FileChange {
+                    ref path,
+                    change: FileChangeKind::Modified,
+                } if path == "src/lib.rs"
+            )),
+            "wait should emit normalized file changes from Codex artifacts"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event.kind,
+                HarnessEventKind::PermissionRequest {
+                    ref action,
+                    ..
+                } if action == "approval"
+            )),
+            "wait should emit approval/user-input style Codex blocking notifications"
+        );
+
+        let empty_wait = adapter.wait(&[], Duration::from_secs(60)).await.unwrap();
+        assert!(!empty_wait.timed_out);
+        assert!(empty_wait.statuses.is_empty());
     }
 
     #[test]
@@ -1391,6 +1726,32 @@ mod tests {
         assert_eq!(value["developerInstructions"], "dev");
         assert_eq!(value["experimentalRawEvents"], true);
         assert_eq!(value["persistExtendedHistory"], true);
+    }
+
+    #[test]
+    fn codex_file_change_fixture_normalizes_paths_without_duplicates() {
+        let fixture = json!({
+            "method": "codex/fileChange/update",
+            "params": {
+                "path": "src/lib.rs",
+                "item": {
+                    "path": "src/main.rs"
+                },
+                "changes": [
+                    { "path": "src/lib.rs" },
+                    { "path": "tests/smoke.rs" }
+                ]
+            }
+        });
+
+        assert_eq!(
+            codex_file_change_paths(&fixture),
+            vec![
+                "src/lib.rs".to_string(),
+                "src/main.rs".to_string(),
+                "tests/smoke.rs".to_string(),
+            ]
+        );
     }
 
     fn fake_thread(id: &str, status: &str) -> Value {

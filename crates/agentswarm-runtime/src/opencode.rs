@@ -4,7 +4,8 @@
 //! AgentSwarm owns durable team and agent addressing; OpenCode sessions are
 //! treated as worker execution contexts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,9 +18,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::error::RuntimeError;
+use crate::events::{EventBus, EventStore, HarnessEvent, HarnessEventKind};
 use crate::harness::{
-    AgentHandle, AgentId, AgentMessage, ArtifactRef, HarnessAdapter, HarnessStatus, MessageId,
-    SendOptions, SpawnSpec, TargetStatus, TeamHandle, TeamId, TeamSpec, TerminationMode,
+    AgentHandle, AgentId, AgentMessage, ArtifactRef, ArtifactStore, HarnessAdapter, HarnessStatus,
+    MessageId, SendOptions, SpawnSpec, TargetStatus, TeamHandle, TeamId, TeamSpec, TerminationMode,
     WaitResult,
 };
 
@@ -94,11 +96,18 @@ impl OpenCodeClient {
         &self,
         session_id: &str,
         input: OpenCodePrompt,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
         let url = self.endpoint(&format!("session/{session_id}/prompt_async"))?;
         let response = self.http.post(url).json(&input).send().await?;
-        let _ = Self::check_status(response).await?;
-        Ok(())
+        let response = Self::check_status(response).await?;
+        let bytes = response.bytes().await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let value = serde_json::from_slice(&bytes).map_err(|error| {
+            RuntimeError::AgentError(format!("OpenCode response JSON: {error}"))
+        })?;
+        Ok(Some(value))
     }
 
     pub async fn abort(&self, session_id: &str) -> Result<bool, RuntimeError> {
@@ -273,6 +282,228 @@ fn parse_sse_frame(frame: &str) -> String {
         .join("\n")
 }
 
+#[derive(Debug, Clone)]
+pub struct OpenCodeEventNormalizer {
+    message_roles: HashMap<String, String>,
+    message_sessions: HashMap<String, String>,
+    message_order: VecDeque<String>,
+    capacity: usize,
+}
+
+impl OpenCodeEventNormalizer {
+    const DEFAULT_CAPACITY: usize = 1024;
+
+    pub fn new() -> Self {
+        Self {
+            message_roles: HashMap::new(),
+            message_sessions: HashMap::new(),
+            message_order: VecDeque::new(),
+            capacity: Self::DEFAULT_CAPACITY,
+        }
+    }
+
+    pub fn normalize(
+        &mut self,
+        session_id: &str,
+        event: &serde_json::Value,
+    ) -> Vec<HarnessEventKind> {
+        let event_type = event
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let properties = event
+            .get("properties")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        match event_type {
+            "session.idle" if opencode_event_session_id(&properties) == Some(session_id) => {
+                vec![HarnessEventKind::Completion {
+                    status: HarnessStatus::Idle,
+                }]
+            }
+            "session.status" if opencode_event_session_id(&properties) == Some(session_id) => {
+                let status = properties
+                    .get("status")
+                    .map(opencode_harness_status)
+                    .unwrap_or(HarnessStatus::Unknown("missing status".to_string()));
+                let mut events = vec![HarnessEventKind::StatusChange {
+                    previous: None,
+                    current: status.clone(),
+                }];
+                if status.is_final_for_wait() {
+                    events.push(HarnessEventKind::Completion { status });
+                }
+                events
+            }
+            "message.updated" => {
+                self.record_message(&properties);
+                Vec::new()
+            }
+            "message.part.delta" => self.normalize_part_delta(session_id, &properties),
+            "message.part.updated" => self.normalize_part_update(session_id, &properties),
+            _ => Vec::new(),
+        }
+    }
+
+    fn record_message(&mut self, properties: &serde_json::Value) {
+        let Some(info) = properties.get("info") else {
+            return;
+        };
+        let Some(message_id) = info.get("id").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        if let Some(role) = info.get("role").and_then(serde_json::Value::as_str) {
+            self.remember_message(message_id);
+            self.message_roles
+                .insert(message_id.to_string(), role.to_string());
+        }
+        if let Some(session_id) = info.get("sessionID").and_then(serde_json::Value::as_str) {
+            self.remember_message(message_id);
+            self.message_sessions
+                .insert(message_id.to_string(), session_id.to_string());
+        }
+    }
+
+    fn normalize_part_delta(
+        &self,
+        session_id: &str,
+        properties: &serde_json::Value,
+    ) -> Vec<HarnessEventKind> {
+        let Some(message_id) = properties
+            .get("messageID")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Vec::new();
+        };
+        if !self.message_matches(session_id, message_id) {
+            return Vec::new();
+        }
+        if opencode_event_session_id(properties).is_some_and(|seen| seen != session_id) {
+            return Vec::new();
+        }
+        let Some(delta) = properties.get("delta").and_then(serde_json::Value::as_str) else {
+            return Vec::new();
+        };
+        let field = properties
+            .get("field")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                properties
+                    .get("partType")
+                    .or_else(|| properties.get("type"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .unwrap_or("text")
+            .to_string();
+        vec![HarnessEventKind::MessageDelta {
+            field,
+            delta: delta.to_string(),
+        }]
+    }
+
+    fn normalize_part_update(
+        &self,
+        session_id: &str,
+        properties: &serde_json::Value,
+    ) -> Vec<HarnessEventKind> {
+        let Some(part) = properties.get("part") else {
+            return Vec::new();
+        };
+        if part.get("sessionID").and_then(serde_json::Value::as_str) != Some(session_id) {
+            return Vec::new();
+        }
+        let Some(message_id) = part.get("messageID").and_then(serde_json::Value::as_str) else {
+            return Vec::new();
+        };
+        if !self.message_matches(session_id, message_id) {
+            return Vec::new();
+        }
+        let Some(part_id) = part.get("id").and_then(serde_json::Value::as_str) else {
+            return Vec::new();
+        };
+        vec![HarnessEventKind::MessagePartUpdated {
+            message_id: message_id.to_string(),
+            part_id: part_id.to_string(),
+        }]
+    }
+
+    fn message_matches(&self, session_id: &str, message_id: &str) -> bool {
+        self.message_roles
+            .get(message_id)
+            .is_some_and(|role| role == "assistant")
+            && self
+                .message_sessions
+                .get(message_id)
+                .is_some_and(|seen_session| seen_session == session_id)
+    }
+
+    fn remember_message(&mut self, message_id: &str) {
+        if self.message_roles.contains_key(message_id)
+            || self.message_sessions.contains_key(message_id)
+            || self
+                .message_order
+                .iter()
+                .any(|known_id| known_id == message_id)
+        {
+            return;
+        }
+        while self.message_order.len() >= self.capacity {
+            if let Some(evicted) = self.message_order.pop_front() {
+                self.message_roles.remove(&evicted);
+                self.message_sessions.remove(&evicted);
+            }
+        }
+        self.message_order.push_back(message_id.to_string());
+    }
+}
+
+impl Default for OpenCodeEventNormalizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn opencode_event_session_id(properties: &serde_json::Value) -> Option<&str> {
+    properties
+        .get("sessionID")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            properties
+                .get("info")
+                .and_then(|info| info.get("sessionID"))
+                .and_then(serde_json::Value::as_str)
+        })
+}
+
+fn opencode_harness_status(value: &serde_json::Value) -> HarnessStatus {
+    match value
+        .get("type")
+        .or(Some(value))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+    {
+        "idle" => HarnessStatus::Idle,
+        "busy" | "running" | "streaming" => HarnessStatus::Busy,
+        "retry" => HarnessStatus::Retry {
+            attempt: value
+                .get("attempt")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            message: value
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            next: value
+                .get("next")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        },
+        other => HarnessStatus::Unknown(other.to_string()),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenCodeHealth {
@@ -389,6 +620,10 @@ pub struct OpenCodeOrchestrator {
     client: OpenCodeClient,
     teams: Mutex<HashMap<TeamId, OpenCodeTeamRecord>>,
     agents: Mutex<HashMap<AgentId, OpenCodeAgentRecord>>,
+    normalizers: Arc<Mutex<HashMap<AgentId, OpenCodeEventNormalizer>>>,
+    bus: EventBus,
+    store: EventStore,
+    artifact_store: ArtifactStore,
     poll_interval: Duration,
     max_teams: usize,
     max_agents: usize,
@@ -400,6 +635,10 @@ impl OpenCodeOrchestrator {
             client,
             teams: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
+            normalizers: Arc::new(Mutex::new(HashMap::new())),
+            bus: EventBus::default(),
+            store: EventStore::default(),
+            artifact_store: ArtifactStore::default(),
             poll_interval: Duration::from_millis(250),
             max_teams: DEFAULT_MAX_TRACKED,
             max_agents: DEFAULT_MAX_TRACKED,
@@ -412,6 +651,16 @@ impl OpenCodeOrchestrator {
 
     pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
         self.poll_interval = poll_interval;
+        self
+    }
+
+    pub fn with_event_store(mut self, store: EventStore) -> Self {
+        self.store = store;
+        self
+    }
+
+    pub fn with_artifact_store(mut self, store: ArtifactStore) -> Self {
+        self.artifact_store = store;
         self
     }
 
@@ -485,10 +734,145 @@ impl OpenCodeOrchestrator {
             .map(HarnessStatus::from)
             .unwrap_or(HarnessStatus::NotFound))
     }
+
+    fn emit(&self, agent_id: &AgentId, kind: HarnessEventKind, payload: serde_json::Value) {
+        let event = HarnessEvent {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            kind,
+            source: "opencode".to_string(),
+            agent_id: agent_id.clone(),
+            payload,
+        };
+        self.bus.publish(event.clone());
+        self.store.append(agent_id, event);
+    }
+
+    pub async fn ingest_event(
+        &self,
+        agent_id: &AgentId,
+        event: &serde_json::Value,
+    ) -> Result<usize, RuntimeError> {
+        let record = self.agent_record(agent_id).await?;
+        Ok(publish_opencode_event(
+            &self.bus,
+            &self.store,
+            &self.normalizers,
+            agent_id,
+            &record.handle.external_id,
+            event,
+        )
+        .await)
+    }
+
+    pub async fn start_event_listener(
+        &self,
+        agent_id: &AgentId,
+        directory: Option<String>,
+        workspace: Option<String>,
+    ) -> Result<tokio::task::JoinHandle<Result<(), RuntimeError>>, RuntimeError> {
+        let record = self.agent_record(agent_id).await?;
+        let session_id = record.handle.external_id;
+        let client = self.client.clone();
+        let bus = self.bus.clone();
+        let store = self.store.clone();
+        let normalizers = self.normalizers.clone();
+        let agent_id = agent_id.clone();
+
+        Ok(tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                match client
+                    .events(directory.as_deref(), workspace.as_deref())
+                    .await
+                {
+                    Ok(mut stream) => {
+                        backoff = Duration::from_millis(250);
+                        loop {
+                            match stream.next_event().await {
+                                Ok(Some(event)) => {
+                                    publish_opencode_event(
+                                        &bus,
+                                        &store,
+                                        &normalizers,
+                                        &agent_id,
+                                        &session_id,
+                                        &event,
+                                    )
+                                    .await;
+                                }
+                                Ok(None) => return Ok(()),
+                                Err(error) => {
+                                    tracing::debug!(
+                                        ?error,
+                                        session_id,
+                                        "OpenCode event stream dropped; reconnecting"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            ?error,
+                            session_id,
+                            "OpenCode event stream connect failed; retrying"
+                        );
+                    }
+                }
+                sleep(backoff).await;
+                backoff = std::cmp::min(backoff * 2, Duration::from_secs(30));
+            }
+        }))
+    }
+}
+
+async fn publish_opencode_event(
+    bus: &EventBus,
+    store: &EventStore,
+    normalizers: &Mutex<HashMap<AgentId, OpenCodeEventNormalizer>>,
+    agent_id: &AgentId,
+    session_id: &str,
+    event: &serde_json::Value,
+) -> usize {
+    let mut normalizers = normalizers.lock().await;
+    let normalizer = normalizers.entry(agent_id.clone()).or_default();
+    let kinds = normalizer.normalize(session_id, event);
+    let count = kinds.len();
+    drop(normalizers);
+    for kind in kinds {
+        let event = HarnessEvent {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            kind,
+            source: "opencode".to_string(),
+            agent_id: agent_id.clone(),
+            payload: serde_json::json!({
+                "opencode": {
+                    "sessionID": session_id,
+                    "event": event,
+                }
+            }),
+        };
+        bus.publish(event.clone());
+        store.append(agent_id, event);
+    }
+    count
 }
 
 #[async_trait]
 impl HarnessAdapter for OpenCodeOrchestrator {
+    fn event_bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    fn event_store(&self) -> &EventStore {
+        &self.store
+    }
+
+    fn artifact_store(&self) -> &ArtifactStore {
+        &self.artifact_store
+    }
+
     async fn create_team(&self, spec: TeamSpec) -> Result<TeamHandle, RuntimeError> {
         let title = spec.title.clone().unwrap_or_else(|| spec.name.clone());
         let session = self
@@ -553,6 +937,24 @@ impl HarnessAdapter for OpenCodeOrchestrator {
             },
         )
         .await;
+        self.normalizers
+            .lock()
+            .await
+            .insert(handle.id.clone(), OpenCodeEventNormalizer::default());
+
+        self.emit(
+            &handle.id,
+            HarnessEventKind::StatusChange {
+                previous: None,
+                current: HarnessStatus::Idle,
+            },
+            serde_json::json!({
+                "opencode": {
+                    "sessionID": &handle.external_id,
+                    "event": "agent.spawned",
+                }
+            }),
+        );
 
         if let Some(prompt) = spec.prompt {
             let message = AgentMessage {
@@ -600,23 +1002,56 @@ impl HarnessAdapter for OpenCodeOrchestrator {
         targets: &[AgentId],
         timeout: Duration,
     ) -> Result<WaitResult, RuntimeError> {
+        if targets.is_empty() {
+            return Ok(WaitResult {
+                statuses: Vec::new(),
+                timed_out: false,
+            });
+        }
         let deadline = Instant::now() + timeout;
         loop {
             // Fetch all session statuses in a single call (fixes N+1).
             let all_statuses = self.client.status().await?;
 
             let mut statuses = Vec::with_capacity(targets.len());
-            let mut any_final = false;
+            let mut all_final = !targets.is_empty();
             for target in targets {
                 let status = self.status_from_map(target, &all_statuses).await?;
-                any_final |= status.is_final_for_wait();
+                all_final &= status.is_final_for_wait();
                 statuses.push(TargetStatus {
                     agent_id: target.clone(),
                     status,
                 });
             }
 
-            if any_final {
+            if all_final {
+                for status in &statuses {
+                    if status.status.is_final_for_wait() {
+                        self.emit(
+                            &status.agent_id,
+                            HarnessEventKind::StatusChange {
+                                previous: None,
+                                current: status.status.clone(),
+                            },
+                            serde_json::json!({
+                                "opencode": {
+                                    "event": "wait.status",
+                                }
+                            }),
+                        );
+                        self.emit(
+                            &status.agent_id,
+                            HarnessEventKind::Completion {
+                                status: status.status.clone(),
+                            },
+                            serde_json::json!({
+                                "opencode": {
+                                    "event": "wait.final",
+                                }
+                            }),
+                        );
+                    }
+                }
                 return Ok(WaitResult {
                     statuses,
                     timed_out: false,
@@ -669,17 +1104,47 @@ impl HarnessAdapter for OpenCodeOrchestrator {
             }
         }
 
-        Ok(previous)
+        self.emit(
+            target,
+            HarnessEventKind::StatusChange {
+                previous: Some(previous),
+                current: HarnessStatus::Idle,
+            },
+            serde_json::json!({
+                "opencode": {
+                    "sessionID": &record.handle.external_id,
+                    "event": "terminate.status",
+                }
+            }),
+        );
+        self.emit(
+            target,
+            HarnessEventKind::Completion {
+                status: HarnessStatus::Idle,
+            },
+            serde_json::json!({
+                "opencode": {
+                    "sessionID": &record.handle.external_id,
+                    "event": "terminate.completion",
+                }
+            }),
+        );
+
+        Ok(HarnessStatus::Idle)
     }
 
     async fn artifacts(&self, target: &AgentId) -> Result<Vec<ArtifactRef>, RuntimeError> {
         let record = self.agent_record(target).await?;
         let diff = self.client.diff(&record.handle.external_id, None).await?;
-        Ok(vec![ArtifactRef {
+        let artifacts = vec![ArtifactRef {
             kind: "opencode.diff".to_string(),
             target_id: target.clone(),
             payload: diff,
-        }])
+        }];
+        for artifact in artifacts.iter().cloned() {
+            self.artifact_store.append(artifact);
+        }
+        Ok(artifacts)
     }
 }
 
@@ -741,6 +1206,365 @@ mod tests {
         );
         assert_eq!(take_sse_data(&mut buffer).as_deref(), Some(""));
         assert!(take_sse_data(&mut buffer).is_none());
+    }
+
+    #[test]
+    fn normalizes_opencode_message_events() {
+        let mut normalizer = OpenCodeEventNormalizer::default();
+        assert!(
+            normalizer
+                .normalize(
+                    "child",
+                    &serde_json::json!({
+                        "type": "message.updated",
+                        "properties": {
+                            "info": {
+                                "id": "msg_assistant",
+                                "sessionID": "child",
+                                "role": "assistant"
+                            }
+                        }
+                    }),
+                )
+                .is_empty()
+        );
+
+        let events = normalizer.normalize(
+            "child",
+            &serde_json::json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "messageID": "msg_assistant",
+                    "partID": "prt_1",
+                    "partType": "text",
+                    "field": "text",
+                    "delta": "hello"
+                }
+            }),
+        );
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            HarnessEventKind::MessageDelta { field, delta } => {
+                assert_eq!(field, "text");
+                assert_eq!(delta, "hello");
+            }
+            other => panic!("wrong event kind: {other:?}"),
+        }
+
+        let events = normalizer.normalize(
+            "child",
+            &serde_json::json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "part": {
+                        "id": "prt_1",
+                        "messageID": "msg_assistant",
+                        "sessionID": "child",
+                        "type": "text",
+                        "text": "hello"
+                    }
+                }
+            }),
+        );
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            HarnessEventKind::MessagePartUpdated {
+                message_id,
+                part_id,
+            } => {
+                assert_eq!(message_id, "msg_assistant");
+                assert_eq!(part_id, "prt_1");
+            }
+            other => panic!("wrong event kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn normalizer_requires_assistant_message_metadata_before_delta() {
+        let mut normalizer = OpenCodeEventNormalizer::default();
+        let events = normalizer.normalize(
+            "child",
+            &serde_json::json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "messageID": "msg_unknown",
+                    "partID": "prt_1",
+                    "partType": "text",
+                    "field": "text",
+                    "delta": "should not leak"
+                }
+            }),
+        );
+        assert!(events.is_empty());
+
+        normalizer.normalize(
+            "child",
+            &serde_json::json!({
+                "type": "message.updated",
+                "properties": {
+                    "info": {
+                        "id": "msg_user",
+                        "sessionID": "child",
+                        "role": "user"
+                    }
+                }
+            }),
+        );
+        let events = normalizer.normalize(
+            "child",
+            &serde_json::json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "messageID": "msg_user",
+                    "partID": "prt_1",
+                    "partType": "text",
+                    "field": "text",
+                    "delta": "user text"
+                }
+            }),
+        );
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn normalizer_bounds_message_metadata() {
+        let mut normalizer = OpenCodeEventNormalizer::new();
+        normalizer.capacity = 2;
+
+        for id in ["msg_1", "msg_2", "msg_3"] {
+            normalizer.normalize(
+                "child",
+                &serde_json::json!({
+                    "type": "message.updated",
+                    "properties": {
+                        "info": {
+                            "id": id,
+                            "sessionID": "child",
+                            "role": "assistant"
+                        }
+                    }
+                }),
+            );
+        }
+
+        assert!(!normalizer.message_roles.contains_key("msg_1"));
+        assert!(normalizer.message_roles.contains_key("msg_2"));
+        assert!(normalizer.message_roles.contains_key("msg_3"));
+    }
+
+    #[test]
+    fn normalizes_opencode_session_events() {
+        let mut normalizer = OpenCodeEventNormalizer::default();
+
+        let events = normalizer.normalize(
+            "child",
+            &serde_json::json!({
+                "type": "session.status",
+                "properties": {
+                    "sessionID": "child",
+                    "status": { "type": "busy" }
+                }
+            }),
+        );
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            HarnessEventKind::StatusChange {
+                current: HarnessStatus::Busy,
+                ..
+            }
+        ));
+
+        let events = normalizer.normalize(
+            "child",
+            &serde_json::json!({
+                "type": "session.idle",
+                "properties": { "sessionID": "child" }
+            }),
+        );
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0],
+            HarnessEventKind::Completion {
+                status: HarnessStatus::Idle
+            }
+        ));
+    }
+
+    #[test]
+    fn normalizes_opencode_event_stream_fixture_to_golden_sequence() {
+        let mut normalizer = OpenCodeEventNormalizer::default();
+        let fixture = [
+            serde_json::json!({
+                "type": "message.updated",
+                "properties": {
+                    "info": {
+                        "id": "msg_assistant",
+                        "sessionID": "child",
+                        "role": "assistant"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "message.part.delta",
+                "properties": {
+                    "messageID": "msg_assistant",
+                    "partID": "prt_1",
+                    "partType": "text",
+                    "field": "text",
+                    "delta": "hello"
+                }
+            }),
+            serde_json::json!({
+                "type": "message.part.updated",
+                "properties": {
+                    "part": {
+                        "id": "prt_1",
+                        "messageID": "msg_assistant",
+                        "sessionID": "child",
+                        "type": "text",
+                        "text": "hello"
+                    }
+                }
+            }),
+            serde_json::json!({
+                "type": "session.idle",
+                "properties": { "sessionID": "child" }
+            }),
+        ];
+
+        let golden = fixture
+            .iter()
+            .flat_map(|event| normalizer.normalize("child", event))
+            .map(|kind| serde_json::to_value(kind).unwrap())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            serde_json::Value::Array(golden),
+            serde_json::json!([
+                {
+                    "kind": "message_delta",
+                    "field": "text",
+                    "delta": "hello"
+                },
+                {
+                    "kind": "message_part_updated",
+                    "message_id": "msg_assistant",
+                    "part_id": "prt_1"
+                },
+                {
+                    "kind": "completion",
+                    "status": "idle"
+                }
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn orchestrator_ingests_opencode_events_into_store() {
+        let client = OpenCodeClient::new("http://127.0.0.1:1").unwrap();
+        let orchestrator = OpenCodeOrchestrator::new(client);
+        let agent_id = AgentId("agent_1".to_string());
+        let team_id = TeamId("team_1".to_string());
+        orchestrator
+            .insert_agent(
+                agent_id.clone(),
+                OpenCodeAgentRecord {
+                    handle: AgentHandle {
+                        id: agent_id.clone(),
+                        team_id,
+                        external_id: "child".to_string(),
+                        name: "worker".to_string(),
+                        agent: None,
+                        metadata: None,
+                    },
+                },
+            )
+            .await;
+
+        let count = orchestrator
+            .ingest_event(
+                &agent_id,
+                &serde_json::json!({
+                    "type": "session.idle",
+                    "properties": { "sessionID": "child" }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let events = orchestrator.event_store().get(&agent_id);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0].kind,
+            HarnessEventKind::Completion {
+                status: HarnessStatus::Idle
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn orchestrator_wait_empty_targets_returns_immediately() {
+        let client = OpenCodeClient::new("http://127.0.0.1:1").unwrap();
+        let orchestrator = OpenCodeOrchestrator::new(client);
+
+        let wait = orchestrator
+            .wait(&[], Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        assert!(!wait.timed_out);
+        assert!(wait.statuses.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires binding a loopback TCP listener"]
+    async fn orchestrator_event_listener_ingests_server_sse() {
+        let server = TestOpenCodeServer::spawn().await;
+        let client = OpenCodeClient::new(server.base_url()).unwrap();
+        let orchestrator = OpenCodeOrchestrator::new(client);
+        let agent_id = AgentId("agent_1".to_string());
+        orchestrator
+            .insert_agent(
+                agent_id.clone(),
+                OpenCodeAgentRecord {
+                    handle: AgentHandle {
+                        id: agent_id.clone(),
+                        team_id: TeamId("team_1".to_string()),
+                        external_id: "child".to_string(),
+                        name: "worker".to_string(),
+                        agent: None,
+                        metadata: None,
+                    },
+                },
+            )
+            .await;
+
+        let handle = orchestrator
+            .start_event_listener(&agent_id, None, None)
+            .await
+            .unwrap();
+        handle.await.unwrap().unwrap();
+
+        let events = orchestrator.event_store().get(&agent_id);
+        assert!(events.iter().any(|event| {
+            matches!(
+                event.kind,
+                HarnessEventKind::MessageDelta {
+                    ref field,
+                    ref delta
+                } if field == "text" && delta == "hello"
+            )
+        }));
+        assert!(events.iter().any(|event| {
+            matches!(
+                event.kind,
+                HarnessEventKind::Completion {
+                    status: HarnessStatus::Idle
+                }
+            )
+        }));
     }
 
     #[tokio::test]
@@ -930,6 +1754,15 @@ mod tests {
                     r#"[{"id":"child","title":"worker","parentID":"root"}]"#,
                 ),
                 ("GET", "/session/status") => json_response(200, r#"{"child":{"type":"idle"}}"#),
+                ("GET", "/event") => response(
+                    200,
+                    "text/event-stream",
+                    concat!(
+                        "data: {\"type\":\"message.updated\",\"properties\":{\"info\":{\"id\":\"msg_assistant\",\"sessionID\":\"child\",\"role\":\"assistant\"}}}\n\n",
+                        "data: {\"type\":\"message.part.delta\",\"properties\":{\"messageID\":\"msg_assistant\",\"partID\":\"prt_1\",\"partType\":\"text\",\"field\":\"text\",\"delta\":\"hello\"}}\n\n",
+                        "data: {\"type\":\"session.idle\",\"properties\":{\"sessionID\":\"child\"}}\n\n",
+                    ),
+                ),
                 ("GET", "/session/child/diff") => {
                     json_response(200, r#"[{"path":"src/lib.rs","type":"modified"}]"#)
                 }

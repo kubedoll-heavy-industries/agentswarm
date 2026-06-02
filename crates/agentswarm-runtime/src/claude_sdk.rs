@@ -22,9 +22,10 @@ use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 use crate::error::RuntimeError;
+use crate::events::{EventBus, EventStore, HarnessEvent, HarnessEventKind};
 use crate::harness::{
-    AgentHandle, AgentId, AgentMessage, ArtifactRef, HarnessAdapter, HarnessStatus, MessageId,
-    SendOptions, SpawnSpec, TargetStatus, TeamHandle, TeamId, TeamSpec, TerminationMode,
+    AgentHandle, AgentId, AgentMessage, ArtifactRef, ArtifactStore, HarnessAdapter, HarnessStatus,
+    MessageId, SendOptions, SpawnSpec, TargetStatus, TeamHandle, TeamId, TeamSpec, TerminationMode,
     WaitResult,
 };
 
@@ -423,6 +424,9 @@ pub struct ClaudeSdkAdapter {
     client: ClaudeSdkClient,
     teams: Mutex<HashMap<TeamId, ClaudeTeamRecord>>,
     agents: Mutex<HashMap<AgentId, ClaudeAgentRecord>>,
+    bus: EventBus,
+    store: EventStore,
+    artifact_store: ArtifactStore,
     poll_interval: Duration,
 }
 
@@ -441,6 +445,9 @@ impl ClaudeSdkAdapter {
             client,
             teams: Mutex::new(HashMap::new()),
             agents: Mutex::new(HashMap::new()),
+            bus: EventBus::default(),
+            store: EventStore::default(),
+            artifact_store: ArtifactStore::default(),
             poll_interval: Duration::from_millis(250),
         }
     }
@@ -452,6 +459,28 @@ impl ClaudeSdkAdapter {
     pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
         self.poll_interval = poll_interval;
         self
+    }
+
+    pub fn with_event_store(mut self, store: EventStore) -> Self {
+        self.store = store;
+        self
+    }
+
+    pub fn with_artifact_store(mut self, store: ArtifactStore) -> Self {
+        self.artifact_store = store;
+        self
+    }
+
+    fn emit(&self, agent_id: &AgentId, kind: HarnessEventKind, payload: Value) {
+        let event = HarnessEvent {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            kind,
+            source: "claude_sdk".to_string(),
+            agent_id: agent_id.clone(),
+            payload,
+        };
+        self.bus.publish(event.clone());
+        self.store.append(agent_id, event);
     }
 
     async fn team_record(&self, team_id: &TeamId) -> Result<ClaudeTeamRecord, RuntimeError> {
@@ -481,6 +510,18 @@ impl ClaudeSdkAdapter {
 
 #[async_trait]
 impl HarnessAdapter for ClaudeSdkAdapter {
+    fn event_bus(&self) -> &EventBus {
+        &self.bus
+    }
+
+    fn event_store(&self) -> &EventStore {
+        &self.store
+    }
+
+    fn artifact_store(&self) -> &ArtifactStore {
+        &self.artifact_store
+    }
+
     async fn create_team(&self, spec: TeamSpec) -> Result<TeamHandle, RuntimeError> {
         let title = spec.title.clone().unwrap_or_else(|| spec.name.clone());
         let session = self
@@ -543,6 +584,21 @@ impl HarnessAdapter for ClaudeSdkAdapter {
                 last_message_id: None,
             },
         );
+
+        self.emit(
+            &handle.id,
+            HarnessEventKind::StatusChange {
+                previous: None,
+                current: HarnessStatus::Idle,
+            },
+            json!({
+                "claude_sdk": {
+                    "sessionId": &handle.external_id,
+                    "event": "agent.spawned",
+                }
+            }),
+        );
+
         Ok(handle)
     }
 
@@ -556,7 +612,7 @@ impl HarnessAdapter for ClaudeSdkAdapter {
         let response = self
             .client
             .send_message(ClaudeSendMessageParams {
-                session_id: record.handle.external_id,
+                session_id: record.handle.external_id.clone(),
                 text: message.text,
                 agent: message.agent,
                 model: message.model.as_ref().map(|model| model.model_id.clone()),
@@ -569,6 +625,22 @@ impl HarnessAdapter for ClaudeSdkAdapter {
             })
             .await?;
         self.set_last_message(agent_id, response.id.clone()).await;
+
+        self.emit(
+            agent_id,
+            HarnessEventKind::StatusChange {
+                previous: None,
+                current: HarnessStatus::Busy,
+            },
+            json!({
+                "claude_sdk": {
+                    "sessionId": &record.handle.external_id,
+                    "messageId": &response.id,
+                    "event": "prompt.sent",
+                }
+            }),
+        );
+
         Ok(MessageId(response.id))
     }
 
@@ -582,19 +654,38 @@ impl HarnessAdapter for ClaudeSdkAdapter {
             .iter()
             .map(|record| record.handle.external_id.clone())
             .collect::<Vec<_>>();
-        if let Ok(statuses) = self.client.wait(&session_ids, timeout).await {
+        if let Ok(client_statuses) = self.client.wait(&session_ids, timeout).await {
+            let statuses: Vec<TargetStatus> = client_statuses
+                .into_iter()
+                .zip(targets.iter())
+                .map(|(status, target)| TargetStatus {
+                    agent_id: target.clone(),
+                    status: status.status.clone(),
+                })
+                .collect();
+            let timed_out = statuses.iter().any(|s| !s.status.is_final_for_wait());
+            for status in &statuses {
+                if status.status.is_final_for_wait() {
+                    self.emit(
+                        &status.agent_id,
+                        HarnessEventKind::StatusChange {
+                            previous: None,
+                            current: status.status.clone(),
+                        },
+                        json!({ "claude_sdk": { "event": "wait.status" } }),
+                    );
+                    self.emit(
+                        &status.agent_id,
+                        HarnessEventKind::Completion {
+                            status: status.status.clone(),
+                        },
+                        json!({ "claude_sdk": { "event": "wait.final" } }),
+                    );
+                }
+            }
             return Ok(WaitResult {
-                timed_out: statuses
-                    .iter()
-                    .any(|status| !status.status.is_final_for_wait()),
-                statuses: statuses
-                    .into_iter()
-                    .zip(targets.iter())
-                    .map(|(status, target)| TargetStatus {
-                        agent_id: target.clone(),
-                        status: status.status,
-                    })
-                    .collect(),
+                timed_out,
+                statuses,
             });
         }
 
@@ -612,6 +703,25 @@ impl HarnessAdapter for ClaudeSdkAdapter {
             }
 
             if all_final {
+                for status in &statuses {
+                    if status.status.is_final_for_wait() {
+                        self.emit(
+                            &status.agent_id,
+                            HarnessEventKind::StatusChange {
+                                previous: None,
+                                current: status.status.clone(),
+                            },
+                            json!({ "claude_sdk": { "event": "wait.status" } }),
+                        );
+                        self.emit(
+                            &status.agent_id,
+                            HarnessEventKind::Completion {
+                                status: status.status.clone(),
+                            },
+                            json!({ "claude_sdk": { "event": "wait.final" } }),
+                        );
+                    }
+                }
                 return Ok(WaitResult {
                     statuses,
                     timed_out: false,
@@ -638,9 +748,37 @@ impl HarnessAdapter for ClaudeSdkAdapter {
         mode: TerminationMode,
     ) -> Result<HarnessStatus, RuntimeError> {
         let record = self.agent_record(target).await?;
-        self.client
+        let previous = self.status(target).await?;
+        let status = self
+            .client
             .terminate(&record.handle.external_id, mode)
-            .await
+            .await?;
+        self.emit(
+            target,
+            HarnessEventKind::StatusChange {
+                previous: Some(previous),
+                current: status.clone(),
+            },
+            json!({
+                "claude_sdk": {
+                    "sessionId": &record.handle.external_id,
+                    "event": "terminate.status",
+                }
+            }),
+        );
+        self.emit(
+            target,
+            HarnessEventKind::Completion {
+                status: status.clone(),
+            },
+            json!({
+                "claude_sdk": {
+                    "sessionId": &record.handle.external_id,
+                    "event": "terminate.completion",
+                }
+            }),
+        );
+        Ok(status)
     }
 
     async fn artifacts(&self, target: &AgentId) -> Result<Vec<ArtifactRef>, RuntimeError> {
@@ -661,6 +799,9 @@ impl HarnessAdapter for ClaudeSdkAdapter {
             target_id: target.clone(),
             payload: serde_json::to_value(self.client.raw_events().await).map_err(encode_error)?,
         });
+        for artifact in artifacts.iter().cloned() {
+            self.artifact_store.append(artifact);
+        }
         Ok(artifacts)
     }
 }

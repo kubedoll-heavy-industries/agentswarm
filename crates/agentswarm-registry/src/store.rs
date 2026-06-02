@@ -6,6 +6,7 @@
 //! - tree `agents`        — key = `binding/<alias>/<binding_id>` → JSON `RuntimeBindingV1`
 //! - tree `did_to_alias`  — key = DID, value = UTF-8 alias bytes
 //! - tree `aliases`       — key = alias, value = empty (set semantics)
+//! - tree `tombstones`    — key = alias, value = deletion timestamp
 //!
 //! Why sled directly instead of lattica: lattica's transitive deps are
 //! currently unbuildable on a fresh resolve (beetswap 0.5.0 →
@@ -28,6 +29,7 @@ use agentswarm_runtime::identity::AgentIdentity;
 const AGENTS_TREE: &str = "agents";
 const DID_INDEX_TREE: &str = "did_to_alias";
 const ALIASES_TREE: &str = "aliases";
+const TOMBSTONES_TREE: &str = "tombstones";
 
 #[derive(Clone)]
 pub struct AgentRegistry {
@@ -39,6 +41,7 @@ struct Inner {
     agents: Tree,
     did_index: Tree,
     aliases: Tree,
+    tombstones: Tree,
     /// Serializes mutating operations so read-modify-write sequences stay
     /// coherent. Reads bypass the lock — last-write-wins under contention.
     write_lock: Mutex<()>,
@@ -61,6 +64,9 @@ impl AgentRegistry {
         let aliases = db
             .open_tree(ALIASES_TREE)
             .map_err(|e| RegistryError::Storage(e.to_string()))?;
+        let tombstones = db
+            .open_tree(TOMBSTONES_TREE)
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -68,6 +74,7 @@ impl AgentRegistry {
                 agents,
                 did_index,
                 aliases,
+                tombstones,
                 write_lock: Mutex::new(()),
             }),
         })
@@ -80,11 +87,29 @@ impl AgentRegistry {
         policy: crate::record::AgentPolicy,
         first_binding: RuntimeBindingV1,
     ) -> Result<()> {
+        self.register_agent_with_display_name(alias, identity, policy, first_binding, None)
+            .await
+    }
+
+    pub async fn register_agent_with_display_name(
+        &self,
+        alias: &str,
+        identity: AgentIdentity,
+        policy: crate::record::AgentPolicy,
+        first_binding: RuntimeBindingV1,
+        display_name: Option<String>,
+    ) -> Result<()> {
         let _guard = self.inner.write_lock.lock().await;
 
         if self.read_meta(alias)?.is_some() {
             return Err(RegistryError::AlreadyExists {
                 alias: alias.to_string(),
+            });
+        }
+        if let Some(existing_alias) = self.read_did_index(&identity.did)? {
+            return Err(RegistryError::DidAlreadyExists {
+                did: identity.did.clone(),
+                alias: existing_alias,
             });
         }
 
@@ -93,7 +118,7 @@ impl AgentRegistry {
             identity: identity.clone(),
             bindings: vec![],
             policy,
-            display_name: None,
+            display_name,
             created_at: Some(now.clone()),
             updated_at: Some(now),
             scope: crate::record::RecordScope::Local,
@@ -103,6 +128,7 @@ impl AgentRegistry {
         self.write_binding(alias, &first_binding)?;
         self.write_did_index(&identity.did, alias)?;
         self.write_alias(alias)?;
+        self.delete_tombstone(alias)?;
         self.flush()?;
         Ok(())
     }
@@ -137,6 +163,8 @@ impl AgentRegistry {
         let _guard = self.inner.write_lock.lock().await;
 
         let Some(record) = self.read_meta(alias)? else {
+            self.write_tombstone(alias)?;
+            self.flush()?;
             return Ok(false);
         };
 
@@ -147,8 +175,13 @@ impl AgentRegistry {
         self.delete_meta(alias)?;
         self.delete_did_index(&record.identity.did)?;
         self.delete_alias(alias)?;
+        self.write_tombstone(alias)?;
         self.flush()?;
         Ok(true)
+    }
+
+    pub async fn is_tombstoned(&self, alias: &str) -> Result<bool> {
+        self.read_tombstone(alias)
     }
 
     pub async fn add_binding(&self, alias: &str, binding: RuntimeBindingV1) -> Result<()> {
@@ -246,6 +279,29 @@ impl AgentRegistry {
         }
         self.flush()?;
         Ok(())
+    }
+
+    pub async fn touch_binding(&self, alias: &str, binding_id: &str) -> Result<String> {
+        let _guard = self.inner.write_lock.lock().await;
+
+        let mut bindings = self.read_bindings(alias)?;
+        let target_idx = bindings
+            .iter()
+            .position(|binding| binding.id == binding_id)
+            .ok_or_else(|| RegistryError::NoBindings {
+                alias: alias.to_string(),
+            })?;
+        let touched_at = chrono::Utc::now().to_rfc3339();
+        bindings[target_idx].last_active = Some(touched_at.clone());
+        let updated = bindings[target_idx].clone();
+        self.write_binding(alias, &updated)?;
+
+        if let Some(mut record) = self.read_meta(alias)? {
+            record.updated_at = Some(touched_at.clone());
+            self.write_meta(alias, &record)?;
+        }
+        self.flush()?;
+        Ok(touched_at)
     }
 
     pub async fn resolve_target(
@@ -395,6 +451,29 @@ impl AgentRegistry {
         Ok(())
     }
 
+    fn write_tombstone(&self, alias: &str) -> Result<()> {
+        self.inner
+            .tombstones
+            .insert(alias.as_bytes(), chrono::Utc::now().to_rfc3339().as_bytes())
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    fn read_tombstone(&self, alias: &str) -> Result<bool> {
+        self.inner
+            .tombstones
+            .contains_key(alias.as_bytes())
+            .map_err(|e| RegistryError::Storage(e.to_string()))
+    }
+
+    fn delete_tombstone(&self, alias: &str) -> Result<()> {
+        self.inner
+            .tombstones
+            .remove(alias.as_bytes())
+            .map_err(|e| RegistryError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     fn delete_alias(&self, alias: &str) -> Result<()> {
         self.inner
             .aliases
@@ -422,4 +501,107 @@ fn binding_prefix(alias: &str) -> String {
 
 fn binding_key(alias: &str, binding_id: &str) -> String {
     format!("binding/{alias}/{binding_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentswarm_runtime::identity::AgentIdentity;
+
+    fn binding(identity: &AgentIdentity, id: &str) -> RuntimeBindingV1 {
+        RuntimeBindingV1 {
+            id: id.to_string(),
+            agent_id: identity.id.clone(),
+            agent_did: identity.did.clone(),
+            harness: "opencode".to_string(),
+            external_id: format!("ses_{id}"),
+            model: None,
+            workspace: None,
+            options: serde_json::Value::Null,
+            last_active: None,
+            workload: None,
+            delegation: None,
+            metadata: serde_json::Value::Null,
+        }
+    }
+
+    #[tokio::test]
+    async fn register_agent_fails_closed_on_alias_did_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = AgentRegistry::open(dir.path()).await.unwrap();
+        let original =
+            AgentIdentity::new("runtime-implementer", "did:p2p:original", "peer-original");
+        let replacement =
+            AgentIdentity::new("runtime-implementer", "did:p2p:replacement", "peer-replacement");
+
+        registry
+            .register_agent(
+                "runtime-implementer",
+                original.clone(),
+                crate::record::AgentPolicy::default(),
+                binding(&original, "original"),
+            )
+            .await
+            .unwrap();
+
+        let error = registry
+            .register_agent(
+                "runtime-implementer",
+                replacement.clone(),
+                crate::record::AgentPolicy::default(),
+                binding(&replacement, "replacement"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RegistryError::AlreadyExists {
+                alias
+            } if alias == "runtime-implementer"
+        ));
+
+        let fetched = registry
+            .get_agent("runtime-implementer")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.identity.did, "did:p2p:original");
+        assert_eq!(fetched.bindings.len(), 1);
+        assert_eq!(fetched.bindings[0].external_id, "ses_original");
+    }
+
+    #[tokio::test]
+    async fn unregister_writes_tombstone_and_explicit_register_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = AgentRegistry::open(dir.path()).await.unwrap();
+        let identity = AgentIdentity::new("docs-operator", "did:p2p:docs", "peer-docs");
+
+        registry
+            .register_agent(
+                "docs-operator",
+                identity.clone(),
+                crate::record::AgentPolicy::default(),
+                binding(&identity, "docs"),
+            )
+            .await
+            .unwrap();
+        assert!(!registry.is_tombstoned("docs-operator").await.unwrap());
+
+        assert!(registry.unregister_agent("docs-operator").await.unwrap());
+        assert!(registry.is_tombstoned("docs-operator").await.unwrap());
+        assert!(registry.get_agent("docs-operator").await.unwrap().is_none());
+
+        registry
+            .register_agent(
+                "docs-operator",
+                identity.clone(),
+                crate::record::AgentPolicy::default(),
+                binding(&identity, "docs-returned"),
+            )
+            .await
+            .unwrap();
+        assert!(!registry.is_tombstoned("docs-operator").await.unwrap());
+        let fetched = registry.get_agent("docs-operator").await.unwrap().unwrap();
+        assert_eq!(fetched.bindings[0].external_id, "ses_docs-returned");
+    }
 }

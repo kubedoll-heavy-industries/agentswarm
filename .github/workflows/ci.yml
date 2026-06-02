@@ -26,6 +26,20 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  rust-supply-chain:
+    name: rust-supply-chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+      - run: bash .github/scripts/check-rust-supply-chain-policy.sh
+      - run: cargo install cargo-audit --version 0.22.1 --locked
+      - run: cargo install cargo-deny --version 0.19.6 --locked
+      - run: cargo audit --config .cargo/audit.toml
+      - run: cargo deny --config deny.toml check advisories bans licenses sources
+
   test-macos:
     name: test-macos
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

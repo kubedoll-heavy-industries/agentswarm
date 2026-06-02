@@ -1,0 +1,56 @@
+name: Docs
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  supply-chain-policy:
+    name: supply-chain-policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: bash .github/scripts/check-supply-chain-policy.sh
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: corepack enable pnpm
+      - run: corepack prepare pnpm@10.26.0 --activate
+      - name: Install docs dependencies
+        if: ${{ hashFiles('docs/pnpm-lock.yaml') != '' }}
+        run: >
+          pnpm install
+          --frozen-lockfile
+          --ignore-scripts
+          --config.minimum-release-age=10080
+          --config.block-exotic-subdeps=true
+        working-directory: docs
+      - name: Build docs
+        if: ${{ hashFiles('docs/pnpm-lock.yaml') != '' }}
+        run: >
+          pnpm
+          --config.minimum-release-age=10080
+          --config.block-exotic-subdeps=true
+          run build:check
+        working-directory: docs
+      - name: Skip until docs lockfile exists
+        if: ${{ hashFiles('docs/pnpm-lock.yaml') == '' }}
+        run: |
+          echo "docs/pnpm-lock.yaml is not committed yet; skipping docs build."
+          echo "Generate it only through the hardened pnpm policy in docs/pnpm-workspace.yaml."

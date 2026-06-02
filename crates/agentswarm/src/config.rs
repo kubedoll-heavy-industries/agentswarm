@@ -18,6 +18,9 @@ pub struct NodeConfig {
     /// Optional tracing/logging configuration.
     #[serde(default)]
     pub tracing: TracingConfig,
+    /// Ingress authentication configuration.
+    #[serde(default)]
+    pub auth: AuthConfig,
 }
 
 /// Configuration for the agent identity and capabilities.
@@ -123,6 +126,20 @@ pub struct StorageConfig {
     pub key_path: Option<PathBuf>,
 }
 
+/// Network ingress authentication configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthConfig {
+    /// Require UCAN authorization tokens on inbound A2A JSON-RPC requests.
+    #[serde(default = "default_true")]
+    pub require_ucan: bool,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self { require_ucan: true }
+    }
+}
+
 /// Tracing configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TracingConfig {
@@ -202,6 +219,7 @@ impl NodeConfig {
             network: NetworkConfig::default(),
             storage: StorageConfig::default(),
             tracing: TracingConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 }
@@ -247,6 +265,9 @@ enable_dht = true
 db_path = "data/tasks.db"
 key_path = "keys/did.pem"
 
+[auth]
+require_ucan = true
+
 [tracing]
 log_level = "debug"
 json = false
@@ -256,5 +277,25 @@ json = false
         assert_eq!(config.agent.skills.len(), 2);
         assert_eq!(config.network.listen_addrs.len(), 1);
         assert!(config.storage.db_path.is_some());
+        assert!(config.auth.require_ucan);
+    }
+
+    #[test]
+    fn auth_defaults_to_require_ucan() {
+        let config = NodeConfig::default_for("secure-node");
+        assert!(config.auth.require_ucan);
+    }
+
+    #[test]
+    fn auth_can_be_explicitly_disabled_for_local_development() {
+        let toml = r#"
+[agent]
+name = "dev-node"
+
+[auth]
+require_ucan = false
+"#;
+        let config: NodeConfig = toml::from_str(toml).unwrap();
+        assert!(!config.auth.require_ucan);
     }
 }

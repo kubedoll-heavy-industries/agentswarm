@@ -16,7 +16,7 @@ The current focus is practical local orchestration:
 - libp2p and A2A protocol crates that will become the network substrate once
   the local harness contract stabilizes
 
-This repository is private while the project is being incubated.
+This repository is public as an early-stage project. The local harness state described below is intentionally ignored and should not be committed.
 
 ## Workspace
 

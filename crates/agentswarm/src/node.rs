@@ -15,10 +15,15 @@ use agentswarm_runtime::llm::LlmAgent;
 use agentswarm_runtime::simple_agent::SimpleAgent;
 use agentswarm_runtime::store::SqliteTaskStore;
 use agentswarm_runtime::tools::ToolRegistry;
+use keyring::{Entry, Error as KeyringError};
 use libp2p::Multiaddr;
 use tracing::{info, warn};
 
-use crate::config::{ModelConfig, NodeConfig, ToolConfig};
+use crate::config::{KeyBackend, ModelConfig, NodeConfig, StorageConfig, ToolConfig};
+
+const DEFAULT_NODE_KEY_PATH: &str = "keys/did.pem";
+const DEFAULT_KEYCHAIN_SERVICE: &str = "agentswarm";
+const DEFAULT_KEYCHAIN_ACCOUNT_PREFIX: &str = "agentswarm-node";
 
 /// A running agentswarm node.
 #[allow(dead_code)]
@@ -161,7 +166,35 @@ impl Node {
 ///
 /// The key is stored as libp2p protobuf-encoded bytes.
 /// This is the standard format used by libp2p-identity.
-pub async fn load_or_create_key_manager(key_path: &Path) -> anyhow::Result<Ed25519KeyManager> {
+pub async fn load_or_create_key_manager(
+    storage: &StorageConfig,
+    identity_label: &str,
+) -> anyhow::Result<Ed25519KeyManager> {
+    if storage.key_backend == KeyBackend::Keychain {
+        let service = storage
+            .keychain_service
+            .clone()
+            .unwrap_or_else(|| DEFAULT_KEYCHAIN_SERVICE.to_string());
+        let account = storage.keychain_account.clone().unwrap_or_else(|| {
+            format!(
+                "{DEFAULT_KEYCHAIN_ACCOUNT_PREFIX}:{}",
+                safe_key_ref(identity_label)
+            )
+        });
+
+        load_or_create_key_manager_from_keyring(&service, &account).await
+    } else {
+        let key_path = storage
+            .key_path
+            .clone()
+            .unwrap_or_else(|| Path::new(DEFAULT_NODE_KEY_PATH).to_path_buf());
+        load_or_create_key_manager_from_file(&key_path).await
+    }
+}
+
+async fn load_or_create_key_manager_from_file(
+    key_path: &Path,
+) -> anyhow::Result<Ed25519KeyManager> {
     if key_path.exists() {
         info!(path = %key_path.display(), "loading existing did key");
         let bytes = std::fs::read(key_path)?;
@@ -183,6 +216,97 @@ pub async fn load_or_create_key_manager(key_path: &Path) -> anyhow::Result<Ed255
         std::fs::write(key_path, &encoded)?;
         Ok(mgr)
     }
+}
+
+async fn load_or_create_key_manager_from_keyring(
+    service: &str,
+    account: &str,
+) -> anyhow::Result<Ed25519KeyManager> {
+    let entry = Entry::new(service, account)?;
+    let encoded = match entry.get_password() {
+        Ok(value) => {
+            info!(service, account, "loading existing did key from keyring");
+            match decode_hex(&value) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return Err(anyhow::anyhow!(
+                        "failed to decode did key in keyring entry {}:{}: {}",
+                        service,
+                        account,
+                        error
+                    ));
+                }
+            }
+        }
+        Err(error) => {
+            if matches!(error, KeyringError::NoEntry) {
+                info!(
+                    service,
+                    account,
+                    error = %error,
+                    "keyring entry missing, generating new did key"
+                );
+                let mut mgr = Ed25519KeyManager::new();
+                mgr.generate()?;
+                let encoded = encode_hex(&mgr.keypair()?.to_protobuf_encoding()?);
+                entry.set_password(&encoded)?;
+                return Ok(mgr);
+            }
+
+            info!(
+                service,
+                account,
+                error = %error,
+                "failed to read keyring entry"
+            );
+            return Err(error.into());
+        }
+    };
+
+    let keypair = libp2p_identity::Keypair::from_protobuf_encoding(&encoded)?;
+    Ok(Ed25519KeyManager::from_keypair(keypair)?)
+}
+
+fn safe_key_ref(label: &str) -> String {
+    let safe = label
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if safe.is_empty() {
+        "identity".to_string()
+    } else {
+        safe
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push_str(&format!("{byte:02x}"));
+    }
+    encoded
+}
+
+fn decode_hex(value: &str) -> anyhow::Result<Vec<u8>> {
+    if (value.len() & 1) != 0 {
+        anyhow::bail!("invalid hex key material");
+    }
+    let mut out = Vec::with_capacity(value.len() / 2);
+    let mut pairs = value.as_bytes().chunks_exact(2);
+    for chunk in pairs.by_ref() {
+        let byte = std::str::from_utf8(chunk)?;
+        out.push(u8::from_str_radix(byte, 16)?);
+    }
+    if !pairs.remainder().is_empty() {
+        anyhow::bail!("invalid hex key material");
+    }
+    Ok(out)
 }
 
 fn build_agent_card(config: &NodeConfig, did: &str) -> AgentCard {
@@ -293,13 +417,17 @@ mod tests {
     async fn test_load_or_create_key_manager() {
         let tmpdir = tempfile::tempdir().unwrap();
         let key_path = tmpdir.path().join("test.key");
+        let storage = StorageConfig {
+            key_path: Some(key_path),
+            ..Default::default()
+        };
 
         // First call creates a new key.
-        let mgr1 = load_or_create_key_manager(&key_path).await.unwrap();
+        let mgr1 = load_or_create_key_manager(&storage, "local").await.unwrap();
         let did1 = DidP2p::new().create(mgr1.keypair().unwrap()).unwrap();
 
         // Second call loads the existing key.
-        let mgr2 = load_or_create_key_manager(&key_path).await.unwrap();
+        let mgr2 = load_or_create_key_manager(&storage, "local").await.unwrap();
         let did2 = DidP2p::new().create(mgr2.keypair().unwrap()).unwrap();
 
         assert_eq!(did1, did2);

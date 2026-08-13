@@ -566,7 +566,12 @@ enum CodexAppServerCommand {
 
 #[derive(Subcommand)]
 enum McpCommand {
-    /// Serve a stdio MCP adapter for persisted Codex app-server agents
+    /// Serve a stdio MCP adapter for persisted Codex app-server agents and OpenCode workers.
+    Serve(McpCodexAppServerArgs),
+
+    /// Backward-compatible alias for `agentswarm mcp serve`.
+    /// Use `serve` going forward.
+    #[command(hide = true)]
     CodexAppServer(McpCodexAppServerArgs),
 }
 
@@ -1091,7 +1096,15 @@ async fn init_agent(
 
     // Generate DID key in the agent directory.
     let key_path = dir.join("keys").join("did.pem");
-    let key_manager = node::load_or_create_key_manager(&key_path).await?;
+    let key_manager = node::load_or_create_key_manager(
+        &config::StorageConfig {
+            key_path: Some(key_path.clone()),
+            key_backend: config::KeyBackend::File,
+            ..Default::default()
+        },
+        name,
+    )
+    .await?;
     let did = agentswarm_did::method::DidP2p::new().create(key_manager.keypair()?)?;
     println!("Generated DID: {did}");
     println!("Saved key: {}", key_path.display());
@@ -1118,12 +1131,7 @@ async fn run_node(config_path: &std::path::Path) -> anyhow::Result<()> {
     info!(config = %config_path.display(), "starting agentswarm node");
 
     // Load DID identity.
-    let key_path = config
-        .storage
-        .key_path
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("keys/did.pem"));
-    let key_manager = node::load_or_create_key_manager(&key_path).await?;
+    let key_manager = node::load_or_create_key_manager(&config.storage, &config.agent.name).await?;
     let did = agentswarm_did::method::DidP2p::new().create(key_manager.keypair()?)?;
     info!(%did, "loaded identity");
 
@@ -1136,12 +1144,7 @@ async fn run_node(config_path: &std::path::Path) -> anyhow::Result<()> {
 
 async fn show_identity(config_path: &std::path::Path) -> anyhow::Result<()> {
     let config = NodeConfig::from_file(config_path)?;
-    let key_path = config
-        .storage
-        .key_path
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("keys/did.pem"));
-    let key_manager = node::load_or_create_key_manager(&key_path).await?;
+    let key_manager = node::load_or_create_key_manager(&config.storage, &config.agent.name).await?;
     let did = agentswarm_did::method::DidP2p::new().create(key_manager.keypair()?)?;
     let peer_id = key_manager.peer_id()?;
 
@@ -2215,7 +2218,11 @@ async fn run_codex_app_server(command: CodexAppServerCommand) -> anyhow::Result<
 
 async fn run_mcp(command: McpCommand) -> anyhow::Result<()> {
     match command {
-        McpCommand::CodexAppServer(args) => run_codex_app_server_mcp(args).await,
+        McpCommand::Serve(args) => run_codex_app_server_mcp(args).await,
+        McpCommand::CodexAppServer(args) => {
+            eprintln!("agentswarm: 'mcp codex-app-server' is deprecated; use 'mcp serve' instead");
+            run_codex_app_server_mcp(args).await
+        }
     }
 }
 
@@ -5617,7 +5624,14 @@ async fn load_or_create_local_agent_identity(
     name: &str,
 ) -> anyhow::Result<AgentIdentity> {
     let key_path = agent_identity_key_path(state_path, name);
-    let key_manager = node::load_or_create_key_manager(&key_path).await?;
+    let key_manager = node::load_or_create_key_manager(
+        &config::StorageConfig {
+            key_path: Some(key_path.clone()),
+            ..Default::default()
+        },
+        &safe_agent_key_name(name),
+    )
+    .await?;
     let did = agentswarm_did::method::DidP2p::new().create(key_manager.keypair()?)?;
     let peer_id = key_manager.peer_id()?.to_string();
     let mut identity = AgentIdentity::new(name.to_string(), did, peer_id)

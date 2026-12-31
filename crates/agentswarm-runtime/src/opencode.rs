@@ -164,6 +164,7 @@ impl OpenCodeClient {
         Ok(OpenCodeEventStream {
             chunks: response.bytes_stream().boxed(),
             buffer: String::new(),
+            pending_utf8: Vec::new(),
         })
     }
 
@@ -207,6 +208,8 @@ impl OpenCodeClient {
 pub struct OpenCodeEventStream {
     chunks: BoxStream<'static, Result<bytes::Bytes, reqwest::Error>>,
     buffer: String,
+    // A transport chunk may end in the middle of a UTF-8 code point.
+    pending_utf8: Vec<u8>,
 }
 
 impl OpenCodeEventStream {
@@ -224,13 +227,15 @@ impl OpenCodeEventStream {
 
             match self.chunks.next().await {
                 Some(Ok(bytes)) => {
-                    let text = std::str::from_utf8(&bytes).map_err(|error| {
-                        RuntimeError::AgentError(format!("decode OpenCode SSE bytes: {error}"))
-                    })?;
-                    self.buffer.push_str(text);
+                    self.append_utf8_chunk(&bytes)?;
                 }
                 Some(Err(error)) => return Err(error.into()),
                 None => {
+                    if !self.pending_utf8.is_empty() {
+                        return Err(RuntimeError::AgentError(
+                            "decode OpenCode SSE bytes: incomplete UTF-8 at end of stream".to_string(),
+                        ));
+                    }
                     let remaining = self.buffer.trim();
                     if remaining.is_empty() {
                         return Ok(None);
@@ -249,6 +254,31 @@ impl OpenCodeEventStream {
                 }
             }
         }
+    }
+
+    fn append_utf8_chunk(&mut self, bytes: &[u8]) -> Result<(), RuntimeError> {
+        self.pending_utf8.extend_from_slice(bytes);
+        match std::str::from_utf8(&self.pending_utf8) {
+            Ok(text) => {
+                self.buffer.push_str(text);
+                self.pending_utf8.clear();
+            }
+            Err(error) if error.error_len().is_none() => {
+                // Keep only the incomplete suffix; complete characters can be parsed now.
+                let valid = error.valid_up_to();
+                let text = std::str::from_utf8(&self.pending_utf8[..valid]).map_err(|error| {
+                    RuntimeError::AgentError(format!("decode OpenCode SSE bytes: {error}"))
+                })?;
+                self.buffer.push_str(text);
+                self.pending_utf8.drain(..valid);
+            }
+            Err(error) => {
+                return Err(RuntimeError::AgentError(format!(
+                    "decode OpenCode SSE bytes: {error}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -741,6 +771,63 @@ mod tests {
         );
         assert_eq!(take_sse_data(&mut buffer).as_deref(), Some(""));
         assert!(take_sse_data(&mut buffer).is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_preserves_utf8_across_every_byte_boundary() {
+        let text = "Ghana ɛ ɔ ₵ 🧪";
+        let encoded = format!("data: {{\"text\":\"{text}\"}}\n\n");
+        for split in 1..encoded.len() {
+            let chunks = vec![
+                Ok(bytes::Bytes::copy_from_slice(&encoded.as_bytes()[..split])),
+                Ok(bytes::Bytes::copy_from_slice(&encoded.as_bytes()[split..])),
+            ];
+            let mut events = OpenCodeEventStream {
+                chunks: futures::stream::iter(chunks).boxed(),
+                buffer: String::new(),
+                pending_utf8: Vec::new(),
+            };
+            let decoded = events.next_event().await.unwrap().unwrap();
+            assert_eq!(decoded["text"], text, "split at byte {split}");
+            assert!(events.next_event().await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_preserves_utf8_one_byte_at_a_time() {
+        let encoded = "data: {\"text\":\"ɛ ɔ ₵ 🧪\"}\n\n";
+        let chunks = encoded
+            .as_bytes()
+            .iter()
+            .map(|byte| Ok(bytes::Bytes::copy_from_slice(&[*byte])))
+            .collect::<Vec<_>>();
+        let mut events = OpenCodeEventStream {
+            chunks: futures::stream::iter(chunks).boxed(),
+            buffer: String::new(),
+            pending_utf8: Vec::new(),
+        };
+        assert_eq!(events.next_event().await.unwrap().unwrap()["text"], "ɛ ɔ ₵ 🧪");
+        assert!(events.next_event().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_rejects_invalid_utf8() {
+        let mut events = OpenCodeEventStream {
+            chunks: futures::stream::iter(vec![Ok(bytes::Bytes::from_static(b"data: \xff"))]).boxed(),
+            buffer: String::new(),
+            pending_utf8: Vec::new(),
+        };
+        assert!(events.next_event().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sse_rejects_truncated_utf8_at_stream_end() {
+        let mut events = OpenCodeEventStream {
+            chunks: futures::stream::iter(vec![Ok(bytes::Bytes::from_static(b"data: \xc9"))]).boxed(),
+            buffer: String::new(),
+            pending_utf8: Vec::new(),
+        };
+        assert!(events.next_event().await.is_err());
     }
 
     #[tokio::test]
